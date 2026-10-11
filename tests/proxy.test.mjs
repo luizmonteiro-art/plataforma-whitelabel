@@ -81,3 +81,45 @@ test('database error is unavailable, not misreported as inactive store', async (
   fixture({ error: { message: 'unavailable' } })
   assert.equal((await proxy(request('/?store=demo'))).status, 503)
 })
+test('www and app hosts are never read as store slugs', async () => {
+  fixture({ store: null })
+  for (const host of ['www.plataforma.com', 'app.plataforma.com']) {
+    const response = await proxy(new NextRequest(`https://${host}/`, { headers: { host } }))
+    // sem slug: cai na captacao (rewrite), nunca em /loja-inativa
+    assert.equal(response.headers.get('location'), null)
+    assert.match(response.headers.get('x-middleware-rewrite') ?? '', /\/captacao$/)
+  }
+  const real = await proxy(new NextRequest('https://tech.plataforma.com/', { headers: { host: 'tech.plataforma.com' } }))
+  assert.equal(new URL(real.headers.get('location')).pathname, '/loja-inativa')
+})
+test('landing redirect is off by default and only moves / (without store) and /captacao', async () => {
+  fixture()
+  delete process.env.LANDING_REDIRECT_URL
+  const off = await proxy(request('/captacao'))
+  assert.equal(off.status, 200)
+  assert.equal(off.headers.get('location'), null)
+
+  process.env.LANDING_REDIRECT_URL = 'https://site.example.test'
+  try {
+    const cap = await proxy(request('/captacao?utm_source=ig'))
+    assert.equal(cap.status, 307)
+    assert.equal(cap.headers.get('location'), 'https://site.example.test/?utm_source=ig')
+
+    const home = await proxy(new NextRequest('https://app.plataforma.com/', { headers: { host: 'app.plataforma.com' } }))
+    assert.equal(home.status, 307)
+    assert.equal(home.headers.get('location'), 'https://site.example.test/')
+
+    // vitrine de loja, superadmin e admin nao mudam
+    assert.equal((await proxy(request('/?store=demo'))).status, 200)
+    const sa = await proxy(request('/superadmin'))
+    assert.equal(sa.status, 200)
+    assert.equal(sa.headers.get('location'), null)
+    assert.equal((await proxy(request('/admin/vendas?store=demo'))).headers.get('location'), null)
+
+    // mesmo host do destino: nao redireciona (evita laco)
+    const same = await proxy(new NextRequest('https://site.example.test/captacao', { headers: { host: 'site.example.test' } }))
+    assert.notEqual(same.status, 307)
+  } finally {
+    delete process.env.LANDING_REDIRECT_URL
+  }
+})

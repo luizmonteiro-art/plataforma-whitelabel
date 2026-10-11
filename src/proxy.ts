@@ -7,6 +7,7 @@
  * 3. Redirecionar para /loja-inativa quando a loja nao puder operar.
  * 4. Proteger /admin/* com autenticacao Supabase.
  * 5. Proteger /superadmin com autenticacao e e-mail do superadmin.
+ * 6. Se LANDING_REDIRECT_URL estiver definida, mandar / (sem loja) e /captacao para o site institucional.
  */
 
 import { createServerClient } from '@supabase/ssr'
@@ -38,19 +39,50 @@ function misconfiguredResponse(scope: 'loja' | 'admin' | 'superadmin') {
   )
 }
 
+// Subdominios que pertencem a plataforma/marca e nunca sao lojas.
+const RESERVED_HOST_LABELS = new Set(['www', 'app'])
+
 function resolveSlug(request: NextRequest): string | null {
   const fromQuery = request.nextUrl.searchParams.get('store')
   if (fromQuery) return fromQuery
 
   const host = request.headers.get('host') ?? ''
   if (host.endsWith(`.${PLATFORM_HOST}`)) {
-    return host.replace(`.${PLATFORM_HOST}`, '').split('.')[0] || null
+    const label = host.replace(`.${PLATFORM_HOST}`, '').split('.')[0] || null
+    if (label && RESERVED_HOST_LABELS.has(label)) return null
+    return label
   }
 
   const fromCookie = request.cookies.get('store_slug')?.value
   if (fromCookie) return fromCookie
 
   return null
+}
+
+/**
+ * Redireciona a landing antiga para o site institucional quando LANDING_REDIRECT_URL esta definida.
+ * Desligado por padrao (variavel ausente). Nunca redireciona para o proprio host, para evitar laco.
+ */
+function landingRedirect(request: NextRequest, hasSlug: boolean): NextResponse | null {
+  const target = (process.env.LANDING_REDIRECT_URL ?? '').trim()
+  if (!target) return null
+
+  const { pathname } = request.nextUrl
+  const isLanding = pathname === '/captacao' || (pathname === '/' && !hasSlug)
+  if (!isLanding) return null
+
+  let destination: URL
+  try {
+    destination = new URL(target)
+  } catch {
+    return null
+  }
+  if (destination.protocol !== 'https:' && destination.protocol !== 'http:') return null
+  if (destination.host === request.nextUrl.host) return null
+
+  destination.pathname = '/'
+  destination.search = request.nextUrl.search
+  return NextResponse.redirect(destination, 307)
 }
 
 function storeResponse(request: NextRequest, storeId: string, planId: string) {
@@ -79,6 +111,9 @@ export async function proxy(request: NextRequest) {
     if (pathname === '/superadmin/login') return NextResponse.next()
     return handleSuperadminAuth(request)
   }
+
+  const landing = landingRedirect(request, Boolean(resolveSlug(request)))
+  if (landing) return landing
 
   const isPlatformOnly = ['/captacao', '/loja-inativa', '/api'].some(
     prefix => pathname === prefix || pathname.startsWith(prefix + '/'),
