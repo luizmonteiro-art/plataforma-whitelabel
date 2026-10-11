@@ -32,9 +32,15 @@ function storeSlug(value: string): string {
     .toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 }
 
+// Caminho relativo: serve para href (igual no servidor e no navegador, sem erro de hidratacao).
+function adminLoginPath(slug: string): string {
+  return `/admin/login?store=${encodeURIComponent(slug)}`
+}
+
+// URL completa: so usar em codigo que roda depois de uma acao do usuario (mensagem de credenciais).
 function adminLoginUrl(slug: string): string {
   const origin = typeof window !== 'undefined' ? window.location.origin : ''
-  return `${origin}/admin/login?store=${encodeURIComponent(slug)}`
+  return `${origin}${adminLoginPath(slug)}`
 }
 
 function whatsappDigits(raw: string): string {
@@ -100,6 +106,7 @@ const emptyForm: CreateStoreInput = {
 export function SuperadminBoard({ stores, requests, envStatus }: Props) {
   const router = useRouter()
   const [pending, startTransition] = useTransition()
+  const [busyStore, setBusyStore] = useState<{ id: string; label: string } | null>(null)
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState<CreateStoreInput>(emptyForm)
   const [toast, setToast] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null)
@@ -167,11 +174,21 @@ export function SuperadminBoard({ stores, requests, envStatus }: Props) {
   }
 
   const toggleActive = (store: StoreRow) => {
+    const next = !store.is_active
+    if (!next && !confirm(`Desativar a loja "${store.slug}"? A vitrine e o painel dela saem do ar ate ser ativada de novo.`)) return
+
+    setBusyStore({ id: store.id, label: next ? 'Ativando...' : 'Desativando...' })
     startTransition(async () => {
-      const res = await setStoreActive(store.id, !store.is_active)
-      setToast(res.ok ? { kind: 'ok', text: res.message } : { kind: 'err', text: res.error })
-      router.refresh()
-      finishToast()
+      try {
+        const res = await setStoreActive(store.id, next)
+        setToast(res.ok ? { kind: 'ok', text: res.message } : { kind: 'err', text: res.error })
+        router.refresh()
+      } catch {
+        setToast({ kind: 'err', text: 'Nao foi possivel concluir. Recarregue a pagina e confira o estado da loja antes de tentar de novo.' })
+      } finally {
+        setBusyStore(null)
+        finishToast(6000)
+      }
     })
   }
 
@@ -677,11 +694,11 @@ export function SuperadminBoard({ stores, requests, envStatus }: Props) {
                       <a href={storeHref(store.slug)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded-lg border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[0.05] transition-all">
                         Abrir <ExternalLink size={11} />
                       </a>
-                      <a href={adminLoginUrl(store.slug)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded-lg border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[0.05] transition-all">
+                      <a href={adminLoginPath(store.slug)} target="_blank" rel="noopener noreferrer" className="flex items-center gap-1 rounded-lg border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[0.05] transition-all">
                         Painel <Settings2 size={11} />
                       </a>
                       <button onClick={() => toggleActive(store)} disabled={pending} className={`flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-semibold transition-all disabled:opacity-50 ${store.is_active ? 'border border-white/[0.08] text-zinc-300 hover:bg-white/[0.05]' : 'bg-[#79e2ad] text-black hover:bg-[#9decc2]'}`}>
-                        {store.is_active ? <><Power size={12} /> Desativar</> : <><Check size={12} /> Ativar</>}
+                        {busyStore?.id === store.id ? <><Loader2 size={12} className="animate-spin" /> {busyStore.label}</> : store.is_active ? <><Power size={12} /> Desativar</> : <><Check size={12} /> Ativar</>}
                       </button>
                       <button onClick={() => resetPassword(store)} disabled={pending} title="Gerar nova senha temporaria para o lojista" className="flex items-center gap-1 rounded-lg border border-white/[0.08] px-2.5 py-1.5 text-[11px] text-zinc-300 hover:bg-white/[0.05] transition-all disabled:opacity-50">
                         <KeyRound size={12} /> Resetar senha
@@ -925,11 +942,17 @@ export function SuperadminBoard({ stores, requests, envStatus }: Props) {
                   <a href={storeHref(selectedStore.slug)} target="_blank" rel="noopener noreferrer" className="rounded-full border border-white/[0.08] px-4 py-2 text-xs text-zinc-300 transition-all hover:bg-white/[0.05]">
                     Abrir vitrine
                   </a>
-                  <a href={adminLoginUrl(selectedStore.slug)} target="_blank" rel="noopener noreferrer" className="rounded-full border border-white/[0.08] px-4 py-2 text-xs text-zinc-300 transition-all hover:bg-white/[0.05]">
+                  <a href={adminLoginPath(selectedStore.slug)} target="_blank" rel="noopener noreferrer" className="rounded-full border border-white/[0.08] px-4 py-2 text-xs text-zinc-300 transition-all hover:bg-white/[0.05]">
                     Abrir painel
                   </a>
-                  <button onClick={() => toggleActive(selectedStore)} disabled={pending} className="rounded-full bg-[#79e2ad] px-4 py-2 text-xs font-semibold text-black transition-all hover:bg-[#9decc2] disabled:opacity-50">
-                    {selectedStore.is_active ? 'Marcar como revisada' : 'Ativar loja'}
+                  <button
+                    onClick={() => toggleActive(selectedStore)}
+                    disabled={pending}
+                    className={`flex items-center gap-1.5 rounded-full px-4 py-2 text-xs font-semibold transition-all disabled:opacity-50 ${selectedStore.is_active ? 'border border-white/[0.08] text-zinc-300 hover:bg-white/[0.05]' : 'bg-[#79e2ad] text-black hover:bg-[#9decc2]'}`}
+                  >
+                    {busyStore?.id === selectedStore.id
+                      ? <><Loader2 size={13} className="animate-spin" /> {busyStore.label}</>
+                      : selectedStore.is_active ? 'Desativar loja' : 'Ativar loja'}
                   </button>
                 </div>
               </div>

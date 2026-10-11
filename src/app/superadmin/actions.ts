@@ -624,8 +624,13 @@ export async function setStoreActive(id: string, active: boolean): Promise<Actio
   const admin = getSupabaseAdmin()
   if (!admin) return { ok: false, error: 'Service role nao configurada no servidor.' }
 
-  const { error } = await admin.from('stores').update({ is_active: active }).eq('id', id)
-  if (error) return { ok: false, error: error.message }
+  try {
+    const { data, error } = await admin.from('stores').update({ is_active: active }).eq('id', id).select('id')
+    if (error) return { ok: false, error: error.message }
+    if (!data?.length) return { ok: false, error: 'Loja nao encontrada. Recarregue a pagina.' }
+  } catch {
+    return { ok: false, error: 'Falha de conexao com o banco. Tente de novo em instantes.' }
+  }
 
   revalidatePath('/superadmin')
   return { ok: true, message: active ? 'Loja ativada.' : 'Loja desativada.' }
