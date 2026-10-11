@@ -52,11 +52,12 @@ export interface PlanDef {
 }
 
 // ─── Planos (espelha o INSERT em supabase-schema.sql) ───────────────
+// Preços e limites vigentes desde 12/10/2026 (definidos pelo dono; mesmos do site usemods.com.br).
 export const PLANS: Record<string, PlanDef> = {
   vitrine: {
     id: 'vitrine',
     name: 'Vitrine',
-    priceBrl: 99.9,
+    priceBrl: 49.9,
     productLimit: 30,
     staffLimit: 0,
     // PROMOCOES (banner da home + feed) é padrão para TODAS as lojas.
@@ -65,8 +66,8 @@ export const PLANS: Record<string, PlanDef> = {
   loja: {
     id: 'loja',
     name: 'Loja',
-    priceBrl: 179.9,
-    productLimit: 150,
+    priceBrl: 79.9,
+    productLimit: 60,
     staffLimit: 0,
     modules: [
       'VITRINE_PUBLICA', 'ESTOQUE', 'CONFIGURACOES', 'PROMOCOES',
@@ -76,7 +77,7 @@ export const PLANS: Record<string, PlanDef> = {
   master: {
     id: 'master',
     name: 'Master',
-    priceBrl: 299.0,
+    priceBrl: 199.9,
     productLimit: 300,
     staffLimit: 2,
     modules: [
