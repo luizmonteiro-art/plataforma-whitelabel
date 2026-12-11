@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { Wallet, AlertTriangle, Users, X, ArrowLeft } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { formatCurrency, cn } from '@/lib/utils'
@@ -15,6 +15,8 @@ function formatarData(iso?: string | null): string {
   return `${dia}/${mes}/${ano}`
 }
 
+type PendingPayment = { requestId: string; saleId: string; amount: number; revision: number }
+
 export function DevedoresClient() {
   const router = useRouter()
   const { storeId } = useAdminStore()
@@ -23,6 +25,41 @@ export function DevedoresClient() {
   const [cobrando, setCobrando] = useState<Sale | null>(null)
   const [valor, setValor] = useState('')
   const [salvando, setSalvando] = useState(false)
+  const [pendente, setPendente] = useState<PendingPayment | null>(null)
+  const [storageReady, setStorageReady] = useState(false)
+  const saving = useRef(false)
+  const key = `modus:pending-payment:v1:${storeId}`
+  const readPending = (): PendingPayment | null => {
+    const raw = localStorage.getItem(key)
+    if (!raw) return null
+    const item = JSON.parse(raw) as PendingPayment
+    if (!item.requestId || !item.saleId || !(item.amount > 0) || !Number.isInteger(item.revision)) throw new Error('invalid')
+    return item
+  }
+  useEffect(() => {
+    try {
+      const raw = localStorage.getItem(key)
+      if (raw) {
+        const item = JSON.parse(raw) as PendingPayment
+        if (!item.requestId || !item.saleId || !(item.amount > 0) || !Number.isInteger(item.revision)) throw new Error('invalid')
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setPendente(item)
+      }
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setStorageReady(true)
+    } catch { alert('Não foi possível verificar pagamentos pendentes. Confira os registros antes de continuar.') }
+    const sync = (event: StorageEvent) => {
+      if (event.key !== key) return
+      try {
+        if (!event.newValue) { setPendente(null); return }
+        const item = JSON.parse(event.newValue) as PendingPayment
+        if (!item.requestId || !item.saleId || !(item.amount > 0) || !Number.isInteger(item.revision)) throw new Error('invalid')
+        setPendente(item)
+      } catch { setStorageReady(false) }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+  }, [key])
 
   // De propósito SEM filtro de período: uma dívida não desaparece quando um
   // período novo começa — só quando é paga.
@@ -39,23 +76,64 @@ export function DevedoresClient() {
   const vencidos = devedores.filter(isVencido)
   const totalVencido = vencidos.reduce((a, s) => a + calcSaldoDevedor(s), 0)
 
-  const abrirCobranca = (s: Sale) => { setCobrando(s); setValor('') }
+  const abrirCobranca = (s: Sale) => {
+    if (!storageReady) { alert('Não foi possível verificar a recuperação de pagamentos. Atualize a página.'); return }
+    if (pendente) { alert('Confira o pagamento pendente antes de iniciar outro.'); return }
+    setCobrando(s); setValor('')
+  }
+
+  const enviarPagamento = async (item: PendingPayment) => {
+    if (saving.current) return
+    saving.current = true
+    setSalvando(true)
+    try {
+      const atualizada = await registerSalePayment(storeId, item.saleId, item.amount, item.requestId, item.revision)
+      setSales(prev => prev.map(s => s.id === atualizada.id ? atualizada : s))
+      if (readPending()?.requestId === item.requestId) { localStorage.removeItem(key); setPendente(null) }
+      setCobrando(null)
+    } catch (e) {
+      if (e && typeof e === 'object' && 'code' in e && e.code === 'P0001') {
+        if (readPending()?.requestId === item.requestId) { localStorage.removeItem(key); setPendente(null) }
+        alert('Pagamento não registrado: ' + ('message' in e ? String(e.message) : 'verifique os dados.'))
+      } else {
+        setPendente(item); setCobrando(null)
+        alert('Não foi possível confirmar o resultado. Use “Verificar pagamento pendente” antes de tentar outro.')
+      }
+    } finally { saving.current = false; setSalvando(false) }
+  }
+
+  const exclusive = async (action: () => Promise<void>) => {
+    if (!navigator.locks) { alert('Este navegador não permite registrar pagamentos com segurança. Use um navegador atualizado.'); return }
+    await navigator.locks.request(`modus:payment:${storeId}`, { ifAvailable: true }, async lock => {
+      if (!lock) { alert('Outro pagamento está sendo processado. Aguarde e atualize a página.'); return }
+      await action()
+    })
+  }
+
+  const verificarPendente = async (item: PendingPayment) => {
+    await exclusive(async () => {
+      const current = readPending()
+      if (!current || current.requestId !== item.requestId) { setPendente(current); return }
+      await enviarPagamento(current)
+    })
+  }
 
   const confirmarPagamento = async () => {
     if (!cobrando) return
     const saldo = calcSaldoDevedor(cobrando)
-    const v = Math.min(saldo, Number(valor.replace(',', '.')) || 0)
-    if (v <= 0) { alert('Informe um valor maior que zero.'); return }
-    setSalvando(true)
+    const v = Number(valor.replace(',', '.'))
+    if (!Number.isFinite(v) || v <= 0) { alert('Informe um valor maior que zero.'); return }
+    if (v > saldo) { alert('O valor informado é maior que o saldo devedor.'); return }
     try {
-      const atualizada = await registerSalePayment(storeId, cobrando.id, v)
-      setSales(prev => prev.map(s => s.id === atualizada.id ? atualizada : s))
-      setCobrando(null)
-    } catch (e) {
-      alert(e instanceof Error ? e.message : 'Não foi possível registrar o pagamento.')
-    } finally {
-      setSalvando(false)
-    }
+      await exclusive(async () => {
+        const previous = readPending()
+        if (previous) { setPendente(previous); alert('Já existe um pagamento pendente de verificação.'); return }
+        const item = { saleId: cobrando.id, amount: v, requestId: crypto.randomUUID(), revision: cobrando.revision ?? 0 }
+        localStorage.setItem(key, JSON.stringify(item))
+        setPendente(item)
+        await enviarPagamento(item)
+      })
+    } catch { alert('Não foi possível verificar a recuperação local. Confira o pagamento antes de tentar novamente.') }
   }
 
   if (!loaded) {
@@ -73,6 +151,11 @@ export function DevedoresClient() {
           Vendas a prazo com saldo em aberto. Não reseta quando um período novo começa.
         </p>
       </div>
+
+      {pendente && <div className="rounded-xl border border-yellow-500/30 p-4 text-sm text-yellow-200">
+        Há um pagamento de {formatCurrency(pendente.amount)} aguardando confirmação.
+        <button disabled={salvando} onClick={() => verificarPendente(pendente)} className="ml-3 underline disabled:opacity-50">Verificar pagamento pendente</button>
+      </div>}
 
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <div className="p-5 rounded-2xl border border-yellow-500/20 bg-yellow-500/[0.06]">

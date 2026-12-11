@@ -79,28 +79,27 @@ export default function PromocoesAdminPage() {
   const postFileRef = useRef<HTMLInputElement>(null)
 
   // Banner functions
-  const toggleBanner = (id: string) => {
-    setBanners(prev => {
-      const next = prev.map(b => b.id === id ? { ...b, is_active: !b.is_active } : b)
-      const updated = next.find(b => b.id === id)
-      if (updated) updateBanner(storeId, id, { is_active: updated.is_active }).catch(() => alert('Não foi possível alterar o banner.'))
-      return next
-    })
+  const toggleBanner = async (id: string) => {
+    const banner = banners.find(b => b.id === id)
+    if (!banner) return
+    try {
+      await updateBanner(storeId, id, { is_active: !banner.is_active })
+      setBanners(prev => prev.map(b => b.id === id ? { ...b, is_active: !banner.is_active } : b))
+    } catch { alert('Não foi possível alterar o banner. Verifique a conexão e tente novamente.') }
   }
 
-  const moveBanner = (id: string, dir: 'up' | 'down') => {
-    setBanners(prev => {
-      const idx = prev.findIndex(b => b.id === id)
-      if (dir === 'up' && idx === 0) return prev
-      if (dir === 'down' && idx === prev.length - 1) return prev
-      const next = [...prev]
-      const swap = dir === 'up' ? idx - 1 : idx + 1
-      ;[next[idx], next[swap]] = [next[swap], next[idx]]
-      // persist new order positions
-      updateBanner(storeId, next[idx].id, { order: idx }).catch(() => alert('Não foi possível reordenar os banners.'))
-      updateBanner(storeId, next[swap].id, { order: swap }).catch(() => {})
-      return next
-    })
+  const moveBanner = async (id: string, dir: 'up' | 'down') => {
+    const idx = banners.findIndex(b => b.id === id)
+    const swap = dir === 'up' ? idx - 1 : idx + 1
+    if (idx < 0 || swap < 0 || swap >= banners.length) return
+    try {
+      await updateBanner(storeId, banners[swap].id, { order: idx })
+      await updateBanner(storeId, banners[idx].id, { order: swap })
+      setBanners(await getBanners(storeId))
+    } catch {
+      try { setBanners(await getBanners(storeId)) } catch { /* preserve the last known state */ }
+      alert('Não foi possível confirmar a ordem dos banners. Confira a lista e tente novamente.')
+    }
   }
 
   const handleBannerImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -122,8 +121,8 @@ export default function PromocoesAdminPage() {
     e.target.value = ''
     try {
       const image_url = await uploadImage(file, 'banners', storeId)
+      await updateBanner(storeId, id, { image_url })
       setBanners(prev => prev.map(b => b.id === id ? { ...b, image_url } : b))
-      await updateBanner(storeId, id, { image_url }).catch(() => alert('Não foi possível trocar a imagem do banner.'))
     } catch (err) {
       console.error(err)
       alert('Não foi possível trocar a imagem do banner. Tente de novo.')
@@ -139,16 +138,18 @@ export default function PromocoesAdminPage() {
       order: banners.length + 1,
     }
     const saved = await upsertBanner(storeId, payload).catch(() => null)
-    const newBanner: Banner = saved ?? { id: String(Date.now()), ...payload }
-    setBanners(prev => [...prev, newBanner])
+    if (!saved) { alert('Não foi possível salvar o banner. Confira a conexão e tente novamente.'); return }
+    setBanners(prev => [...prev, saved])
     setShowBannerForm(false)
     setBannerForm({ title: '', subtitle: '', badge: '', cta_text: 'Aproveitar', cta_href: '/loja', image_url: '' })
   }
 
   const deleteBanner = async (id: string) => {
     if (confirm('Remover este banner?')) {
-      await deleteBannerDb(storeId, id).catch(console.error)
-      setBanners(prev => prev.filter(b => b.id !== id))
+      try {
+        await deleteBannerDb(storeId, id)
+        setBanners(prev => prev.filter(b => b.id !== id))
+      } catch { alert('Não foi possível remover o banner. Confira a conexão e tente novamente.') }
     }
   }
 
@@ -177,7 +178,7 @@ export default function PromocoesAdminPage() {
       order: posts.length + 1,
     }).catch(() => null)
     if (!saved) {
-      alert('Não foi possível publicar o post. Se for a primeira vez, rode a migração de posts no Supabase (scripts/migration-posts.sql). Depois tente de novo.')
+      alert('Não foi possível salvar a novidade. Confira a conexão e tente novamente.')
       return
     }
     setPosts(prev => [...prev, fromDbPost(saved)])
@@ -185,29 +186,28 @@ export default function PromocoesAdminPage() {
     setPostForm({ image: '', caption: '', tag: 'Novo', tagColor: TAG_OPTIONS[0].color, link: '/loja' })
   }
 
-  const togglePost = (id: string) => {
-    setPosts(prev => {
-      const next = prev.map(p => p.id === id ? { ...p, is_active: !p.is_active } : p)
-      const u = next.find(p => p.id === id)
-      if (u) updatePost(storeId, id, { is_active: u.is_active }).catch(() => alert('Não foi possível alterar o post.'))
-      return next
-    })
+  const togglePost = async (id: string) => {
+    const post = posts.find(p => p.id === id)
+    if (!post) return
+    try {
+      await updatePost(storeId, id, { is_active: !post.is_active })
+      setPosts(prev => prev.map(p => p.id === id ? { ...p, is_active: !post.is_active } : p))
+    } catch { alert('Não foi possível alterar a novidade. Confira a conexão e tente novamente.') }
   }
-  const deletePost = (id: string) => {
+  const deletePost = async (id: string) => {
     if (!confirm('Remover este post?')) return
-    deletePostDb(storeId, id).catch(console.error)
-    setPosts(prev => prev.filter(p => p.id !== id))
+    try { await deletePostDb(storeId, id); setPosts(prev => prev.filter(p => p.id !== id)) }
+    catch { alert('Não foi possível remover a novidade. Confira a conexão e tente novamente.') }
   }
 
-  const togglePromo = (id: string) => {
-    setPromoProducts(prev => {
-      const next = prev.map(p => p.id === id
-        ? { ...p, promo_price: p.promo_price ? undefined : Math.round(p.price * 0.9) }
-        : p)
-      const u = next.find(p => p.id === id)
-      if (u) updateProductPromo(storeId, id, u.promo_price ?? null).catch(console.error)
-      return next
-    })
+  const togglePromo = async (id: string) => {
+    const product = promoProducts.find(p => p.id === id)
+    if (!product) return
+    const price = product.promo_price ? null : Math.round(product.price * 90) / 100
+    try {
+      await updateProductPromo(storeId, id, price)
+      setPromoProducts(prev => prev.map(p => p.id === id ? { ...p, promo_price: price ?? undefined } : p))
+    } catch { alert('Não foi possível alterar o desconto. Confira a conexão e tente novamente.') }
   }
 
   return (
@@ -469,7 +469,7 @@ export default function PromocoesAdminPage() {
           <h2 className="text-base font-semibold text-white flex items-center gap-2">
             <Percent size={16} className="text-[var(--accent)]" /> Descontos rápidos em produtos
           </h2>
-          <p className="text-xs text-zinc-600">Ative ou desative promoção de 10% por produto. Em produção, você pode definir o percentual exato.</p>
+          <p className="text-xs text-zinc-600">Ative ou desative desconto de 10% por produto.</p>
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             {promoProducts.filter(p => p.is_active).map(p => (
               <div key={p.id} className="flex items-center gap-3 p-4 rounded-2xl bg-[#141414] border border-white/[0.06]">

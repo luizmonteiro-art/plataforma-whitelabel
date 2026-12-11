@@ -1,20 +1,27 @@
 'use client'
 
-import { useState, useRef } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { Plus, Search, Edit2, Trash2, X, Package, ChevronDown, ArrowLeft, ImagePlus, Upload, Sparkles, ArrowUpRight } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { formatCurrency, categoryLabel, conditionLabel, conditionColor, cn } from '@/lib/utils'
 import { useProducts, useAdminStore, usePlan } from '@/contexts/AdminStore'
-import { upsertProduct, deleteProduct, uploadImage } from '@/lib/db'
+import { deleteProduct, uploadImage, getProductImeis, saveProductWithImei } from '@/lib/db'
 import { nextPlanWithMoreProducts } from '@/lib/plans'
 import type { Product, ProductCategory, ProductCondition } from '@/types'
 
 interface Props { initialProducts: Product[] }
+type PendingProduct = { requestId: string; product: Partial<Product>; imei: string; expectedStock: number | null; expectedProduct: Product | null; expectedImei: string | null }
+function definitiveProductFailure(error: unknown): boolean {
+  if (!error || typeof error !== 'object' || !('code' in error)) return false
+  const code = String(error.code)
+  return ['P0002', '23505', '23514', '23502', '22P02'].includes(code) ||
+    (code === 'P0001' && 'message' in error && String(error.message).includes('produto mudou'))
+}
 
 const emptyForm = {
   name: '', brand: '', category: 'iphone' as ProductCategory,
   condition: 'lacrado' as ProductCondition, price: '', promo_price: '', cost: '',
-  stock_qty: '', description: '', images: [] as string[],
+  stock_qty: '', description: '', images: [] as string[], imei: '',
 }
 
 // Slug robusto: remove acentos e caracteres especiais (evita slug quebrado/colisão).
@@ -33,6 +40,15 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
   const [products, setProductsRaw] = useProducts()
   const setProducts = (fn: (prev: Product[]) => Product[]) => setProductsRaw(fn)
   const [search, setSearch] = useState('')
+  const [imeis, setImeis] = useState<Record<string, string>>({})
+  const [imeiError, setImeiError] = useState('')
+  const [imeisStoreId, setImeisStoreId] = useState<string | null>(null)
+  const imeisLoaded = imeisStoreId === storeId
+  useEffect(() => {
+    let cancelled = false
+    getProductImeis(storeId).then(data => { if (!cancelled) { setImeis(data); setImeisStoreId(storeId) } }).catch(() => { if (!cancelled) setImeiError('Não foi possível carregar os IMEIs. Atualize a página antes de editar o estoque.') })
+    return () => { cancelled = true }
+  }, [storeId])
   const [showForm, setShowForm] = useState(false)
   const [showLimitModal, setShowLimitModal] = useState(false)
   const [editProduct, setEditProduct] = useState<Product | null>(null)
@@ -42,6 +58,33 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
   const [uploading, setUploading] = useState(false)
   const [uploadProgress, setUploadProgress] = useState<{ atual: number; total: number } | null>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const saveLock = useRef(false)
+  const [saving, setSaving] = useState(false)
+  const [pending, setPending] = useState<PendingProduct | null>(null)
+  const [storageReady, setStorageReady] = useState(false)
+  const pendingKey = `modus:pending-product:v1:${storeId}`
+  const readPending = (): PendingProduct | null => {
+    const raw = localStorage.getItem(pendingKey)
+    if (!raw) return null
+    const item = JSON.parse(raw) as PendingProduct
+    if (!item.requestId || !item.product?.name || typeof item.imei !== 'string') throw new Error('Produto pendente inválido')
+    return item
+  }
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPending(readPending())
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setStorageReady(true)
+    } catch { setStorageReady(false) }
+    const sync = (event: StorageEvent) => {
+      if (event.key !== pendingKey) return
+      try { setPending(readPending()) } catch { setStorageReady(false) }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingKey])
 
   const atLimit = products.length >= productLimit
   const nearLimit = products.length >= productLimit * 0.8
@@ -49,15 +92,19 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
 
   const filtered = products.filter(p =>
     p.name.toLowerCase().includes(search.toLowerCase()) ||
-    p.brand.toLowerCase().includes(search.toLowerCase())
+    p.brand.toLowerCase().includes(search.toLowerCase()) ||
+    (imeis[p.id] ?? '').includes(search.trim())
   )
 
   const openNew = () => {
+    if (!storageReady || pending) { alert('Confira o produto pendente antes de continuar.'); return }
     if (atLimit) { setShowLimitModal(true); return }
     setForm(emptyForm); setEditProduct(null); setImageUrlDraft(''); setShowForm(true)
   }
 
   const openEdit = (p: Product) => {
+    if (!storageReady || pending) { alert('Confira o produto pendente antes de continuar.'); return }
+    if (!imeisLoaded) { alert('Aguarde o carregamento dos IMEIs ou atualize a página antes de editar.'); return }
     setForm({
       name: p.name, brand: p.brand, category: p.category,
       condition: p.condition, price: String(p.price),
@@ -65,6 +112,7 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
       cost: p.cost ? String(p.cost) : '',
       stock_qty: String(p.stock_qty), description: p.description,
       images: [...p.images],
+      imei: imeis[p.id] ?? '',
     })
     setEditProduct(p)
     setImageUrlDraft('')
@@ -124,46 +172,77 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
   }
 
   const handleSave = async () => {
+    if (saveLock.current) return
     if (!form.name || !form.price || !form.stock_qty) return
-    if (editProduct) {
-      const updated: Product = {
-        ...editProduct, ...form,
-        price: Number(form.price),
-        promo_price: form.promo_price ? Number(form.promo_price) : undefined,
-        cost: form.cost ? Number(form.cost) : undefined,
-        stock_qty: Number(form.stock_qty),
-        images: form.images,
-      }
-      const saved = await upsertProduct(storeId, updated, editProduct.stock_qty).catch(e => { alert(e.message || 'Não foi possível salvar. Atualize a página e confira o estoque.'); return null })
-      if (!saved) {
-        return // mantém o modal aberto para nova tentativa; não falsifica sucesso
-      }
-      setProducts(prev => prev.map(p => p.id === editProduct.id ? saved : p))
-    } else {
-      // Defesa extra: bloqueia criação acima do limite do plano
-      if (atLimit) { setShowForm(false); setShowLimitModal(true); return }
-      const payload = {
-        slug: slugify(form.name),
-        is_featured: false as const, is_active: true as const,
-        name: form.name, brand: form.brand, category: form.category,
-        condition: form.condition, description: form.description,
-        images: form.images,
-        price: Number(form.price),
-        promo_price: form.promo_price ? Number(form.promo_price) : undefined,
-        cost: form.cost ? Number(form.cost) : undefined,
-        stock_qty: Number(form.stock_qty),
-      }
-      const saved = await upsertProduct(storeId, payload).catch(e => { console.error(e); return null })
-      if (!saved) {
-        alert('Não foi possível salvar o produto. Pode ser falha de conexão ou um produto com nome/slug já existente. Tente novamente.')
-        return // não insere produto "fantasma" que sumiria ao recarregar
-      }
-      setProducts(prev => [saved, ...prev])
+    if (!imeisLoaded) { alert('Aguarde o carregamento dos IMEIs ou atualize a página antes de salvar.'); return }
+    const imei = form.imei.trim()
+    if (imei && (!/^\d{15}$/.test(imei) || Number(form.stock_qty) > 1)) {
+      alert('Informe um IMEI com 15 números e cadastre uma unidade por produto.')
+      return
     }
-    setShowForm(false)
+    if (!storageReady || !navigator.locks) { alert('Não foi possível verificar produtos pendentes neste navegador.'); return }
+    if (!editProduct && atLimit) { setShowForm(false); setShowLimitModal(true); return }
+    const payload: Partial<Product> = {
+      ...(editProduct ? { id: editProduct.id } : { slug: imei ? `${slugify(form.name)}-${crypto.randomUUID().slice(0, 8)}` : slugify(form.name), is_featured: false, is_active: true }),
+      name: form.name, brand: form.brand, category: form.category, condition: form.condition,
+      description: form.description, images: form.images, price: Number(form.price),
+      promo_price: form.promo_price ? Number(form.promo_price) : undefined,
+      cost: form.cost ? Number(form.cost) : undefined, stock_qty: Number(form.stock_qty),
+    }
+    saveLock.current = true; setSaving(true)
+    try {
+      await navigator.locks.request(`modus:product:${storeId}`, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Outro produto está sendo salvo.')
+        const previous = readPending()
+        if (previous) { setPending(previous); throw new Error('Confira o produto pendente.') }
+        const item: PendingProduct = { requestId: crypto.randomUUID(), product: payload, imei, expectedStock: editProduct?.stock_qty ?? null, expectedProduct: editProduct, expectedImei: editProduct ? (imeis[editProduct.id] ?? '') : null }
+        localStorage.setItem(pendingKey, JSON.stringify(item)); setPending(item)
+        await sendPending(item)
+      })
+      setShowForm(false)
+    } catch (error) {
+      if (definitiveProductFailure(error)) alert('Produto não salvo. Confira se o IMEI ou o nome já está em uso e atualize a página caso o estoque tenha mudado.')
+      else { setShowForm(false); alert('Não foi possível confirmar o produto. Verifique a operação pendente antes de continuar.') }
+    }
+    finally { saveLock.current = false; setSaving(false) }
+  }
+
+  const sendPending = async (item: PendingProduct) => {
+    let saved: Product
+    try { saved = await saveProductWithImei(storeId, item.requestId, item.product, item.imei, item.expectedStock, item.expectedProduct, item.expectedImei) }
+    catch (error) {
+      if (definitiveProductFailure(error) && readPending()?.requestId === item.requestId) {
+        localStorage.removeItem(pendingKey); setPending(null)
+      }
+      throw error
+    }
+    // A retry may return a product edited since the first successful attempt.
+    // Reload its IMEI instead of restoring the stale request value to the UI.
+    const currentImeis = await getProductImeis(storeId)
+    setProducts(prev => [saved, ...prev.filter(p => p.id !== saved.id)])
+    setImeis(currentImeis)
+    if (readPending()?.requestId === item.requestId) { localStorage.removeItem(pendingKey); setPending(null) }
+  }
+
+  const verifyPending = async () => {
+    if (saveLock.current || !navigator.locks) return
+    saveLock.current = true; setSaving(true)
+    try {
+      await navigator.locks.request(`modus:product:${storeId}`, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Outro produto está sendo salvo.')
+        const item = readPending()
+        if (!item) { setPending(null); return }
+        await sendPending(item)
+      })
+    } catch (error) {
+      if (error && typeof error === 'object' && 'code' in error && error.code === 'P0002') alert('O produto foi salvo e depois excluído. Ele não foi recriado.')
+      else alert('Ainda não foi possível confirmar. Verifique conexão, estoque e IMEI antes de tentar novamente.')
+    }
+    finally { saveLock.current = false; setSaving(false) }
   }
 
   const handleDelete = async (id: string) => {
+    if (!storageReady || pending) { alert('Confira o produto pendente antes de excluir.'); return }
     if (confirm('Remover este produto?')) {
       try {
         await deleteProduct(storeId, id)
@@ -231,9 +310,14 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
       {/* Search */}
       <div className="relative max-w-sm">
         <Search size={14} className="absolute left-3.5 top-1/2 -translate-y-1/2 text-zinc-500" />
-        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar produto ou marca..."
+        <input value={search} onChange={e => setSearch(e.target.value)} placeholder="Buscar produto, marca ou IMEI..."
           className="w-full bg-[#141414] border border-white/[0.08] rounded-xl pl-9 pr-4 py-2.5 text-sm text-white placeholder:text-zinc-600 focus:outline-none focus:border-[var(--accent)]/40 transition-all" />
       </div>
+      {imeiError && <p role="alert" className="text-sm text-red-400">{imeiError}</p>}
+      {!storageReady && <p role="alert" className="text-sm text-red-400">Não foi possível verificar produtos pendentes. Atualize a página.</p>}
+      {pending && <div className="rounded-xl border border-yellow-500/30 p-4 text-sm text-yellow-200">Há um produto aguardando confirmação: {pending.product.name}.
+        <button disabled={saving} onClick={verifyPending} className="ml-3 underline disabled:opacity-50">Verificar produto pendente</button>
+      </div>}
 
       {/* Cards — efeito "puxar pasta do arquivo" */}
       <div className="space-y-2">
@@ -275,6 +359,7 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
                 </span>
               </div>
               <p className="text-xs text-zinc-500 mt-0.5">{p.brand} · {categoryLabel[p.category]}</p>
+              {imeis[p.id] && <p className="text-xs text-zinc-500 mt-0.5">IMEI: {imeis[p.id]}</p>}
             </div>
 
             {/* Preço */}
@@ -324,6 +409,13 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
                 </div>
 
                 {/* Marca */}
+                <div className="col-span-2">
+                  <label className="block text-xs font-medium text-zinc-400 mb-1.5">IMEI (opcional)</label>
+                  <input inputMode="numeric" maxLength={15} value={form.imei} onChange={e => setForm(f => ({ ...f, imei: e.target.value.replace(/\D/g, '') }))} placeholder="15 números"
+                    className="w-full bg-[#1a1a1a] border border-white/[0.08] rounded-xl px-4 py-2.5 text-sm text-white focus:outline-none focus:border-[var(--accent)]/40 transition-all" />
+                  <p className="mt-1 text-[10px] text-zinc-600">Um IMEI identifica um aparelho: cadastre uma unidade por produto.</p>
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-zinc-400 mb-1.5">Marca *</label>
                   <input value={form.brand} onChange={e => setForm(f => ({ ...f, brand: e.target.value }))} placeholder="Apple"
@@ -506,7 +598,7 @@ export function EstoqueClient({ initialProducts: _ }: Props) {
 
             <div className="flex gap-3 px-6 py-4 border-t border-white/[0.06]">
               <button onClick={() => setShowForm(false)} className="flex-1 py-2.5 border border-white/[0.08] text-zinc-400 rounded-xl text-sm hover:bg-white/[0.04] transition-all">Cancelar</button>
-              <button onClick={handleSave} className="flex-1 py-2.5 bg-[var(--accent)] hover:bg-[var(--accent)] text-black font-semibold rounded-xl text-sm transition-all active:scale-95">Salvar</button>
+              <button disabled={saving} onClick={handleSave} className="flex-1 py-2.5 bg-[var(--accent)] hover:bg-[var(--accent)] text-black font-semibold rounded-xl text-sm transition-all active:scale-95 disabled:opacity-50">{saving ? 'Salvando...' : 'Salvar'}</button>
             </div>
           </div>
         </div>

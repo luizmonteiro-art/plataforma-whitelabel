@@ -1,11 +1,11 @@
 'use client'
 
-import { useState } from 'react'
+import { useState, useRef, useEffect } from 'react'
 import { Calendar, CheckCircle, X, Clock, MessageCircle, Star, ArrowLeft, AlertTriangle, Edit2, ChevronDown } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { formatDateTime, appointmentStatusLabel, cn } from '@/lib/utils'
 import { useAppointments, useAdminStore, useStoreConfig } from '@/contexts/AdminStore'
-import { upsertAppointment, updateAppointment } from '@/lib/db'
+import { updateAppointmentChecked, createAppointmentOnce, updateAppointment } from '@/lib/db'
 import type { Appointment, AppointmentStatus } from '@/types'
 
 interface Props { initialAppointments: Appointment[] }
@@ -29,10 +29,49 @@ export function AgendamentosClient({ initialAppointments: _ }: Props) {
   const [prioritized, setPrioritized] = useState<string[]>([])
   const [editAppt, setEditAppt] = useState<Appointment | null>(null)
   const [filter, setFilter] = useState<AppointmentStatus | 'todos'>('todos')
+  const [showNew, setShowNew] = useState(false)
+  const [newAppt, setNewAppt] = useState({ customer_name: '', customer_phone: '', service_name: '', scheduled_at: '', device_info: '', problem: '' })
+  const [savingNew, setSavingNew] = useState(false)
+  const newLock = useRef(false)
+  const [pending, setPending] = useState<(Partial<Appointment> & { id: string }) | null>(null)
+  const [storageReady, setStorageReady] = useState(false)
+  const pendingKey = `modus:pending-appointment:v1:${storeId}`
+  const readPending = (): (Partial<Appointment> & { id: string }) | null => {
+    const raw = localStorage.getItem(pendingKey)
+    if (!raw) return null
+    const item = JSON.parse(raw) as Partial<Appointment> & { id: string }
+    if (!item.id || !item.customer_name || !item.service_name || !item.scheduled_at) throw new Error('Agendamento pendente inválido')
+    return item
+  }
+  const reconcileFailure = (error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
+    if (['P0002', '23514', '23502', '22P02', '22008'].includes(code)) {
+      localStorage.removeItem(pendingKey); setPending(null)
+      return code === 'P0002' ? 'O agendamento foi salvo e depois excluído. Ele não foi recriado.' : 'Agendamento não salvo. Revise os dados e tente novamente.'
+    }
+    return 'Não foi possível confirmar o agendamento. Confira a operação pendente antes de tentar novamente.'
+  }
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPending(readPending())
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setStorageReady(true)
+    } catch { setStorageReady(false) }
+    const sync = (event: StorageEvent) => {
+      if (event.key !== pendingKey) return
+      try { setPending(readPending()) } catch { setStorageReady(false) }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingKey])
 
   const updateStatus = async (id: string, status: AppointmentStatus) => {
-    await updateAppointment(storeId, id, { status }).catch(() => alert('Não foi possível alterar o agendamento. Verifique sua conexão.'))
-    setAppointments(prev => prev.map(a => a.id === id ? { ...a, status } : a))
+    try {
+      const saved = await updateAppointment(storeId, id, { status })
+      setAppointments(prev => prev.map(a => a.id === id ? saved : a))
+    } catch { alert('Não foi possível alterar o agendamento. Verifique sua conexão.') }
   }
 
   const togglePriority = (id: string) => {
@@ -41,9 +80,53 @@ export function AgendamentosClient({ initialAppointments: _ }: Props) {
 
   const saveEdit = async () => {
     if (!editAppt) return
-    await upsertAppointment(storeId, editAppt).catch(console.error)
-    setAppointments(prev => prev.map(a => a.id === editAppt.id ? editAppt : a))
-    setEditAppt(null)
+    const original = appointments.find(a => a.id === editAppt.id)
+    if (!original) { alert('Agendamento indisponível. Atualize a página.'); return }
+    try {
+      const saved = await updateAppointmentChecked(storeId, original, editAppt)
+      setAppointments(prev => prev.map(a => a.id === saved.id ? saved : a))
+      setEditAppt(null)
+    } catch (error) { alert(error instanceof Error ? error.message : 'Não foi possível salvar o agendamento. Verifique sua conexão.') }
+  }
+
+  const createAppointment = async () => {
+    if (newLock.current) return
+    if (!newAppt.customer_name.trim() || !newAppt.service_name.trim() || !newAppt.scheduled_at || Number.isNaN(new Date(newAppt.scheduled_at).getTime())) {
+      alert('Informe cliente, serviço e data e horário válidos.')
+      return
+    }
+    if (!storageReady || !navigator.locks) { alert('Não foi possível verificar agendamentos pendentes neste navegador.'); return }
+    newLock.current = true; setSavingNew(true)
+    try {
+      await navigator.locks.request(`modus:appointment:${storeId}`, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Outro agendamento está sendo processado.')
+        const previous = readPending()
+        if (previous) { setPending(previous); throw new Error('Confira o agendamento pendente antes de criar outro.') }
+        const item: Partial<Appointment> & { id: string } = { id: crypto.randomUUID(), ...newAppt, customer_name: newAppt.customer_name.trim(), service_name: newAppt.service_name.trim(), scheduled_at: new Date(newAppt.scheduled_at).toISOString(), status: 'pendente' }
+        localStorage.setItem(pendingKey, JSON.stringify(item)); setPending(item)
+        const saved = await createAppointmentOnce(storeId, item)
+        setAppointments(prev => [saved, ...prev.filter(a => a.id !== saved.id)])
+        if (readPending()?.id === item.id) { localStorage.removeItem(pendingKey); setPending(null) }
+      })
+      setShowNew(false); setNewAppt({ customer_name: '', customer_phone: '', service_name: '', scheduled_at: '', device_info: '', problem: '' })
+    } catch (error) { setShowNew(false); alert(reconcileFailure(error)) }
+    finally { newLock.current = false; setSavingNew(false) }
+  }
+
+  const verifyPending = async () => {
+    if (newLock.current || !navigator.locks) return
+    newLock.current = true; setSavingNew(true)
+    try {
+      await navigator.locks.request(`modus:appointment:${storeId}`, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Outro agendamento está sendo processado.')
+        const item = readPending()
+        if (!item) { setPending(null); return }
+        const saved = await createAppointmentOnce(storeId, item)
+        setAppointments(prev => [saved, ...prev.filter(a => a.id !== saved.id)])
+        if (readPending()?.id === item.id) { localStorage.removeItem(pendingKey); setPending(null) }
+      })
+    } catch (error) { alert(reconcileFailure(error)) }
+    finally { newLock.current = false; setSavingNew(false) }
   }
 
   const groups: AppointmentStatus[] = ['pendente', 'confirmado', 'realizado', 'cancelado']
@@ -69,8 +152,28 @@ export function AgendamentosClient({ initialAppointments: _ }: Props) {
               {appointments.filter(a => a.status === 'pendente').length} pendente{appointments.filter(a => a.status === 'pendente').length !== 1 ? 's' : ''} · {prioritized.length} priorizado{prioritized.length !== 1 ? 's' : ''}
             </p>
           </div>
+          <button onClick={() => { if (!storageReady || pending) { alert('Confira o agendamento pendente antes de criar outro.'); return } setShowNew(true) }} className="rounded-xl bg-[var(--accent)] px-4 py-2 text-sm font-semibold text-black">Novo agendamento</button>
         </div>
       </div>
+
+      {!storageReady && <p role="alert" className="text-sm text-red-400">Não foi possível verificar agendamentos pendentes. Atualize a página.</p>}
+      {pending && <div className="rounded-xl border border-yellow-500/30 p-4 text-sm text-yellow-200">Há um agendamento de {pending.customer_name} aguardando confirmação.
+        <button disabled={savingNew} onClick={verifyPending} className="ml-3 underline disabled:opacity-50">Verificar agendamento pendente</button>
+      </div>}
+
+      {showNew && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
+        <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-[#161616] border border-white/10 p-5 space-y-3">
+          <h2 className="text-lg font-semibold text-white">Novo agendamento</h2>
+          {([
+            ['customer_name', 'Cliente *', 'text'], ['customer_phone', 'Telefone', 'tel'],
+            ['service_name', 'Serviço *', 'text'], ['scheduled_at', 'Data e horário *', 'datetime-local'],
+            ['device_info', 'Aparelho', 'text'], ['problem', 'Observações', 'text'],
+          ] as const).map(([field,label,type]) => <label key={field} className="block text-xs text-zinc-400">{label}
+            <input type={type} value={newAppt[field]} onChange={e => setNewAppt(prev => ({ ...prev, [field]: e.target.value }))} className="mt-1 w-full rounded-xl border border-white/10 bg-[#222] px-3 py-2 text-sm text-white" />
+          </label>)}
+          <div className="flex gap-3 pt-2"><button disabled={savingNew} onClick={() => setShowNew(false)} className="flex-1 rounded-xl border border-white/10 py-2 text-zinc-300">Cancelar</button><button disabled={savingNew} onClick={createAppointment} className="flex-1 rounded-xl bg-[var(--accent)] py-2 font-semibold text-black disabled:opacity-50">{savingNew ? 'Salvando...' : 'Salvar'}</button></div>
+        </div>
+      </div>}
 
       {/* Summary cards */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
@@ -207,12 +310,12 @@ export function AgendamentosClient({ initialAppointments: _ }: Props) {
                     )}
 
                     {/* Notificar WhatsApp */}
-                    <a
-                      href={`https://wa.me/55${appt.customer_phone.replace(/\D/g, '')}?text=${encodeURIComponent(`Olá ${appt.customer_name}! Seu agendamento para ${appt.service_name} foi *${appointmentStatusLabel[appt.status]}* para ${formatDateTime(appt.scheduled_at)}. ${storeName}.`)}`}
+                    {appt.customer_phone.replace(/\D/g, '').length >= 10 && <a
+                      href={`https://wa.me/${appt.customer_phone.replace(/\D/g, '').length >= 12 && appt.customer_phone.replace(/\D/g, '').startsWith('55') ? '' : '55'}${appt.customer_phone.replace(/\D/g, '')}?text=${encodeURIComponent(`Olá ${appt.customer_name}! Seu agendamento para ${appt.service_name} foi *${appointmentStatusLabel[appt.status]}* para ${formatDateTime(appt.scheduled_at)}. ${storeName}.`)}`}
                       target="_blank" rel="noopener noreferrer"
                       className="flex items-center gap-1.5 px-3 py-1.5 bg-[var(--accent)]/10 border border-[var(--accent)]/25 text-[var(--accent)] hover:bg-[var(--accent)]/20 rounded-xl text-xs font-medium transition-all ml-auto active:scale-90">
                       <MessageCircle size={12} /> Notificar
-                    </a>
+                    </a>}
                   </div>
                 </div>
               </div>

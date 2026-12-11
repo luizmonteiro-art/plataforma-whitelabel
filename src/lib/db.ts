@@ -13,6 +13,7 @@ import type {
   Product, Service, Appointment, ServiceOrder, Sale, Banner, Quote,
   Expense, DashboardPeriod, SalePaymentType,
 } from '@/types'
+import type { SaleInput } from '@/lib/pending-sale'
 
 /**
  * Seletor de cliente Supabase, ciente do contexto (RLS):
@@ -66,6 +67,32 @@ export async function updateStoreConfig(storeId: string, config: Partial<Omit<St
 }
 
 // ─── products ─────────────────────────────────────────────────────
+
+export async function getProductImeis(storeId: string): Promise<Record<string, string>> {
+  const { data, error } = await db().from('product_imeis').select('product_id, imei').eq('store_id', storeId)
+  if (error) throw error
+  return Object.fromEntries((data ?? []).map(row => [row.product_id, row.imei]))
+}
+
+export async function saveProductImei(storeId: string, productId: string, imei: string) {
+  const normalized = imei.trim()
+  if (normalized && !/^\d{15}$/.test(normalized)) throw new Error('O IMEI deve conter exatamente 15 números.')
+  if (!normalized) {
+    const { error } = await db().from('product_imeis').delete().eq('store_id', storeId).eq('product_id', productId)
+    if (error) throw error
+    return
+  }
+  const { error } = await db().from('product_imeis').upsert({ store_id: storeId, product_id: productId, imei: normalized })
+  if (error) throw error
+}
+
+export async function saveProductWithImei(storeId: string, requestId: string, product: Partial<Product>, imei: string, expectedStock: number | null, expectedProduct: Product | null, expectedImei: string | null) {
+  const { data, error } = await db().rpc('save_product_with_imei', {
+    p_store: storeId, p_request: requestId, p_product: product, p_imei: imei, p_expected_stock: expectedStock, p_expected_product: expectedProduct, p_expected_imei: expectedImei,
+  })
+  if (error) throw error
+  return data as Product
+}
 
 export async function getProducts(storeId: string): Promise<Product[]> {
   const { data, error } = await db()
@@ -191,6 +218,24 @@ export async function upsertAppointment(storeId: string, appt: Partial<Appointme
   return data as Appointment
 }
 
+export async function updateAppointmentChecked(storeId: string, before: Appointment, after: Appointment) {
+  let query = db().from('appointments').update({ ...after, store_id: storeId }).eq('store_id', storeId).eq('id', before.id)
+  for (const field of ['customer_name','customer_phone','service_name','scheduled_at','status','device_info','problem','notes'] as const) {
+    const value = before[field]
+    query = value == null ? query.is(field, null) : query.eq(field, value)
+  }
+  const { data, error } = await query.select().single()
+  if (error?.code === 'PGRST116') throw new Error('O agendamento mudou. Atualize a página e reabra a edição.')
+  if (error) throw error
+  return data as Appointment
+}
+
+export async function createAppointmentOnce(storeId: string, appt: Partial<Appointment> & { id: string }) {
+  const { data, error } = await db().rpc('create_manual_record_once', { p_store: storeId, p_kind: 'appointment', p_record: appt })
+  if (error) throw error
+  return data as Appointment
+}
+
 export async function deleteAppointment(storeId: string, id: string) {
   const { error } = await db()
     .from('appointments').delete().eq('id', id).eq('store_id', storeId)
@@ -234,10 +279,55 @@ export async function upsertServiceOrder(storeId: string, order: Partial<Service
   return data as ServiceOrder
 }
 
+export async function updateServiceOrderChecked(storeId: string, before: ServiceOrder, after: ServiceOrder) {
+  if (!before.updated_at) throw new Error('Atualize a página antes de editar esta ordem.')
+  const { data, error } = await db().from('service_orders')
+    .update({ ...after, updated_at: new Date().toISOString(), store_id: storeId })
+    .eq('store_id', storeId).eq('id', before.id).eq('updated_at', before.updated_at).select().single()
+  if (error?.code === 'PGRST116') throw new Error('A ordem foi alterada. Atualize a página antes de editá-la novamente.')
+  if (error) throw error
+  return data as ServiceOrder
+}
+
 export async function deleteServiceOrder(storeId: string, id: string) {
   const { error } = await db()
     .from('service_orders').delete().eq('id', id).eq('store_id', storeId)
   if (error) throw error
+}
+
+export interface ServiceAttachment {
+  id: string; store_id: string; order_id: string; object_path: string
+  file_name: string; content_type: string; created_at: string
+}
+const SERVICE_ATTACHMENT_BUCKET = 'service-attachments'
+
+export async function getServiceAttachments(storeId: string, orderId: string): Promise<ServiceAttachment[]> {
+  const { data, error } = await db().from('service_order_attachments').select('*').eq('store_id', storeId).eq('order_id', orderId).order('created_at')
+  if (error) throw error
+  return (data ?? []) as ServiceAttachment[]
+}
+
+export async function uploadServiceAttachment(storeId: string, orderId: string, file: File): Promise<ServiceAttachment> {
+  if (!['image/jpeg', 'image/png', 'image/webp', 'application/pdf'].includes(file.type) || file.size > 10 * 1024 * 1024 || file.size === 0)
+    throw new Error('Use JPG, PNG, WEBP ou PDF de até 10 MB.')
+  const id = crypto.randomUUID()
+  const path = `${storeId}/${orderId}/${id}`
+  const bucket = db().storage.from(SERVICE_ATTACHMENT_BUCKET)
+  const uploaded = await bucket.upload(path, file, { upsert: false, contentType: file.type })
+  if (uploaded.error) throw uploaded.error
+  const record = { id, store_id: storeId, order_id: orderId, object_path: path, file_name: file.name, content_type: file.type }
+  const saved = await db().from('service_order_attachments').insert(record).select().single()
+  if (!saved.error) return saved.data as ServiceAttachment
+  // The insert may have committed even when its response was lost.
+  const existing = await db().from('service_order_attachments').select('*').eq('store_id', storeId).eq('id', id).maybeSingle()
+  if (existing.data) return existing.data as ServiceAttachment
+  throw saved.error
+}
+
+export async function getServiceAttachmentUrl(path: string, fileName: string): Promise<string> {
+  const { data, error } = await db().storage.from(SERVICE_ATTACHMENT_BUCKET).createSignedUrl(path, 60, { download: fileName })
+  if (error) throw error
+  return data.signedUrl
 }
 
 // ─── sales ────────────────────────────────────────────────────────
@@ -252,13 +342,17 @@ export async function getSales(storeId: string): Promise<Sale[]> {
   return (data ?? []) as Sale[]
 }
 
-export async function saveSaleAtomic(storeId: string, sale: Pick<Sale, 'id' | 'items' | 'total' | 'payment_method' | 'customer_name' | 'status' | 'revision'>, requestId: string) {
-  const { data, error } = await db().rpc('save_sale_atomic', {
+export async function saveSaleAtomic(storeId: string, sale: SaleInput, requestId: string) {
+  const base = {
     p_store_id: storeId, p_sale_id: sale.id, p_request_id: requestId,
-    p_revision: sale.revision ?? 0, p_items: sale.items, p_total: sale.total,
+    p_items: sale.items, p_total: sale.total,
     p_payment_method: sale.payment_method, p_customer_name: sale.customer_name ?? null,
-    p_status: sale.status ?? 'aprovado',
-  })
+  }
+  const { data, error } = sale.finance
+    ? await db().rpc('create_sale_with_finance', { ...base, p_payment_type: sale.finance.paymentType,
+      p_entry: sale.finance.entry, p_due: sale.finance.due, p_trade_device: sale.finance.tradeDevice,
+      p_trade_value: sale.finance.tradeValue })
+    : await db().rpc('save_sale_atomic', { ...base, p_revision: sale.revision ?? 0, p_status: sale.status ?? 'aprovado' })
   if (error?.code === 'PGRST202') throw new Error('Registro indisponível: a atualização do banco ainda não foi aplicada. Nenhuma confirmação foi emitida.')
   if (error) throw error
   if (!data?.id) throw new Error('Não foi possível confirmar a gravação. Tente novamente para verificar a mesma operação.')
@@ -270,9 +364,9 @@ export async function saveSaleAtomic(storeId: string, sale: Pick<Sale, 'id' | 'i
  * insert/update revogados desde a migração de vendas atômicas — e porque o
  * saldo precisa ser conferido com a linha travada, não no navegador.
  */
-export async function registerSalePayment(storeId: string, saleId: string, valor: number) {
-  const { data, error } = await db().rpc('register_sale_payment', {
-    p_store_id: storeId, p_sale_id: saleId, p_valor: valor,
+export async function registerSalePayment(storeId: string, saleId: string, valor: number, requestId: string, revision: number) {
+  const { data, error } = await db().rpc('register_sale_payment_once', {
+    p_store_id: storeId, p_sale_id: saleId, p_valor: valor, p_request_id: requestId, p_revision: revision,
   })
   if (error?.code === 'PGRST202') throw new Error('Recebimento indisponível: a atualização do banco ainda não foi aplicada.')
   if (error) throw error
@@ -369,6 +463,25 @@ export async function upsertExpense(storeId: string, expense: Partial<Expense> &
     .upsert({ ...expense, store_id: storeId })
     .select()
     .single()
+  if (error) throw error
+  return data as Expense
+}
+
+export async function updateExpenseChecked(storeId: string, before: Expense, after: Partial<Expense>) {
+  let query = db().from('expenses').update({ ...after, updated_at: new Date().toISOString() }).eq('store_id', storeId).eq('id', before.id)
+  for (const field of ['description','amount','category','payment_method','date','notes','affects_cash'] as const) {
+    const value = before[field]
+    query = value == null ? query.is(field, null) : query.eq(field, value)
+  }
+  const { data, error } = await query.select().single()
+  if (error?.code === 'PGRST116') throw new Error('A despesa mudou. Atualize a página e reabra a edição.')
+  if (error) throw error
+  return data as Expense
+}
+
+// The server records the operation ID so a retry cannot recreate a deleted row.
+export async function createExpenseOnce(storeId: string, expense: Partial<Expense> & { id: string }) {
+  const { data, error } = await db().rpc('create_manual_record_once', { p_store: storeId, p_kind: 'expense', p_record: expense })
   if (error) throw error
   return data as Expense
 }

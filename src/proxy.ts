@@ -161,6 +161,14 @@ export async function proxy(request: NextRequest) {
     return handleAdminAuth(request, store.id, store.plan_id)
   }
 
+  // The owner may use the admin even when the public storefront is disabled.
+  if (!pathname.startsWith('/admin')) {
+    const { data: publicAvailable, error: availabilityError } = await createSupabaseClient(request)
+      .rpc('store_is_available', { p_store_id: store.id })
+    if (availabilityError) return new NextResponse('Não foi possível consultar a loja. Tente novamente.', { status: 503 })
+    if (!publicAvailable) return new NextResponse('Página indisponível.', { status: 404 })
+  }
+
   const response = storeResponse(request, store.id, store.plan_id)
   const querySlug = request.nextUrl.searchParams.get('store')
   if (querySlug) {

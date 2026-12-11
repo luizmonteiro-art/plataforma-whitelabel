@@ -1,11 +1,11 @@
 'use client'
 
-import { useState, useMemo } from 'react'
+import { useState, useMemo, useEffect, useRef } from 'react'
 import { Plus, Trash2, X, ArrowLeft, TrendingDown, Receipt, Filter } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { formatCurrency, cn } from '@/lib/utils'
 import { useExpenses, useAdminStore, useLoaded } from '@/contexts/AdminStore'
-import { upsertExpense, deleteExpense } from '@/lib/db'
+import { updateExpenseChecked, createExpenseOnce, deleteExpense } from '@/lib/db'
 import type { Expense, ExpenseCategory, PaymentMethod } from '@/types'
 
 const CATEGORIAS: { id: ExpenseCategory; label: string }[] = [
@@ -26,17 +26,22 @@ const PAGAMENTOS: { id: PaymentMethod; label: string }[] = [
   { id: 'cartao_credito', label: 'Cartão de crédito' },
 ]
 
-const hoje = () => new Date().toISOString().slice(0, 10)
+const hoje = () => {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
 
 function formatarData(iso: string): string {
   const [ano, mes, dia] = iso.slice(0, 10).split('-')
   return `${dia}/${mes}/${ano}`
 }
 
-const formVazio = {
+const formVazio = () => ({
   description: '', amount: '', category: 'outros' as ExpenseCategory,
   payment_method: 'dinheiro' as PaymentMethod, date: hoje(), notes: '', affects_cash: true,
-}
+})
+
+type PendingExpense = Partial<Expense> & { id: string }
 
 export function DespesasClient() {
   const router = useRouter()
@@ -47,6 +52,41 @@ export function DespesasClient() {
   const [editando, setEditando] = useState<Expense | null>(null)
   const [mostrarForm, setMostrarForm] = useState(false)
   const [salvando, setSalvando] = useState(false)
+  const [pending, setPending] = useState<PendingExpense | null>(null)
+  const [storageReady, setStorageReady] = useState(false)
+  const saving = useRef(false)
+  const pendingKey = `modus:pending-expense:v1:${storeId}`
+  const readPending = (): PendingExpense | null => {
+    const raw = localStorage.getItem(pendingKey)
+    if (!raw) return null
+    const item = JSON.parse(raw) as PendingExpense
+    if (!item.id || !item.description || !(Number(item.amount) > 0)) throw new Error('Registro pendente inválido')
+    return item
+  }
+  const reconcileFailure = (error: unknown) => {
+    const code = error && typeof error === 'object' && 'code' in error ? String(error.code) : ''
+    if (['P0002', '23514', '23502', '22P02', '22008'].includes(code)) {
+      localStorage.removeItem(pendingKey); setPending(null)
+      return code === 'P0002' ? 'A despesa foi salva e depois excluída. Ela não foi recriada.' : 'Despesa não salva. Revise os dados e tente novamente.'
+    }
+    return 'Não foi possível confirmar a despesa. Verifique a operação pendente antes de tentar outra.'
+  }
+  useEffect(() => {
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setPending(readPending())
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setStorageReady(true)
+    } catch { setStorageReady(false) }
+    const sync = (event: StorageEvent) => {
+      if (event.key !== pendingKey) return
+      try { setPending(readPending()) } catch { setStorageReady(false) }
+    }
+    window.addEventListener('storage', sync)
+    return () => window.removeEventListener('storage', sync)
+    // readPending depends only on pendingKey.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingKey])
   const [filtroCategoria, setFiltroCategoria] = useState<ExpenseCategory | 'todas'>('todas')
 
   const filtradas = useMemo(
@@ -63,7 +103,10 @@ export function DespesasClient() {
 
   const totalFiltrado = filtradas.reduce((a, e) => a + e.amount, 0)
 
-  const abrirNova = () => { setEditando(null); setForm(formVazio); setMostrarForm(true) }
+  const abrirNova = () => {
+    if (!storageReady || pending) { alert('Confira a despesa pendente antes de lançar outra.'); return }
+    setEditando(null); setForm(formVazio()); setMostrarForm(true)
+  }
 
   const abrirEdicao = (e: Expense) => {
     setEditando(e)
@@ -76,13 +119,14 @@ export function DespesasClient() {
   }
 
   const salvar = async () => {
+    if (saving.current) return
     const valor = Number(form.amount.replace(',', '.'))
     if (!form.description.trim()) { alert('Descreva a despesa.'); return }
-    if (!valor || valor <= 0) { alert('Informe um valor maior que zero.'); return }
-    setSalvando(true)
+    if (!Number.isFinite(valor) || Number(valor.toFixed(2)) < 0.01) { alert('Informe um valor de pelo menos R$ 0,01.'); return }
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(form.date) || Number.isNaN(new Date(`${form.date}T12:00:00`).getTime())) { alert('Informe uma data válida.'); return }
+    saving.current = true; setSalvando(true)
     try {
-      const salva = await upsertExpense(storeId, {
-        ...(editando ? { id: editando.id } : {}),
+      const payload = {
         description: form.description.trim(),
         amount: Number(valor.toFixed(2)),
         category: form.category,
@@ -90,21 +134,52 @@ export function DespesasClient() {
         date: form.date,
         notes: form.notes.trim(),
         affects_cash: form.affects_cash,
-      })
-      setExpenses(prev => editando
-        ? prev.map(e => e.id === salva.id ? salva : e)
-        : [salva, ...prev])
+      }
+      if (editando) {
+        const salva = await updateExpenseChecked(storeId, editando, payload)
+        setExpenses(prev => prev.map(e => e.id === salva.id ? salva : e))
+      } else {
+        if (!storageReady || !navigator.locks) throw new Error('Não foi possível verificar a recuperação de despesas neste navegador.')
+        await navigator.locks.request(`modus:expense:${storeId}`, { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error('Outra despesa está sendo processada. Aguarde e atualize a página.')
+          const previous = readPending()
+          if (previous) { setPending(previous); throw new Error('Confira a despesa pendente antes de lançar outra.') }
+          const item = { id: crypto.randomUUID(), ...payload }
+          localStorage.setItem(pendingKey, JSON.stringify(item)); setPending(item)
+          const salva = await createExpenseOnce(storeId, item)
+          setExpenses(prev => [salva, ...prev.filter(e => e.id !== salva.id)])
+          if (readPending()?.id === item.id) { localStorage.removeItem(pendingKey); setPending(null) }
+        })
+      }
       setMostrarForm(false)
-      setForm(formVazio)
+      setForm(formVazio())
       setEditando(null)
     } catch (e) {
-      alert(e instanceof Error ? e.message : 'Não foi possível salvar a despesa.')
+      if (!editando) setMostrarForm(false)
+      alert(editando ? (e instanceof Error ? e.message : 'Não foi possível salvar a edição. Verifique sua conexão.') : reconcileFailure(e))
     } finally {
-      setSalvando(false)
+      saving.current = false; setSalvando(false)
     }
   }
 
+  const verificarPendente = async () => {
+    if (saving.current || !navigator.locks) return
+    saving.current = true; setSalvando(true)
+    try {
+      await navigator.locks.request(`modus:expense:${storeId}`, { ifAvailable: true }, async lock => {
+        if (!lock) throw new Error('Outra despesa está sendo processada.')
+        const item = readPending()
+        if (!item) { setPending(null); return }
+        const salva = await createExpenseOnce(storeId, item)
+        setExpenses(prev => [salva, ...prev.filter(e => e.id !== salva.id)])
+        if (readPending()?.id === item.id) { localStorage.removeItem(pendingKey); setPending(null) }
+      })
+    } catch (error) { alert(reconcileFailure(error)) }
+    finally { saving.current = false; setSalvando(false) }
+  }
+
   const excluir = async (e: Expense) => {
+    if (!storageReady || pending) { alert('Confira a despesa pendente antes de excluir um lançamento.'); return }
     if (!confirm(`Excluir a despesa "${e.description}"?`)) return
     try {
       await deleteExpense(storeId, e.id)
@@ -135,6 +210,12 @@ export function DespesasClient() {
           <Plus size={16} /> Nova despesa
         </button>
       </div>
+
+      {!storageReady && <p role="alert" className="text-sm text-red-400">Não foi possível verificar despesas pendentes. Atualize a página antes de lançar.</p>}
+      {pending && <div className="rounded-xl border border-yellow-500/30 p-4 text-sm text-yellow-200">
+        Há uma despesa de {formatCurrency(Number(pending.amount))} aguardando confirmação.
+        <button disabled={salvando} onClick={verificarPendente} className="ml-3 underline disabled:opacity-50">Verificar despesa pendente</button>
+      </div>}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
         <div className="p-5 rounded-2xl border border-red-500/20 bg-red-500/[0.06]">
@@ -189,7 +270,19 @@ export function DespesasClient() {
         </div>
       ) : (
         <div className="rounded-2xl border border-white/[0.08] overflow-hidden">
-          <div className="overflow-x-auto">
+          <div className="sm:hidden divide-y divide-white/[0.06]">
+            {filtradas.map(e => <div key={e.id} className="p-4 space-y-2">
+              <div className="flex items-start justify-between gap-3">
+                <button onClick={() => abrirEdicao(e)} className="min-w-0 text-left font-medium text-white break-words">{e.description}</button>
+                <span className="shrink-0 font-semibold text-white">{formatCurrency(e.amount)}</span>
+              </div>
+              <p className="text-sm text-zinc-400">{formatarData(e.date)} · {CATEGORIAS.find(c => c.id === e.category)?.label ?? e.category} · {PAGAMENTOS.find(p => p.id === e.payment_method)?.label ?? e.payment_method}</p>
+              {!e.affects_cash && <p className="text-xs text-zinc-400">Não sai do caixa</p>}
+              {e.notes && <p className="text-sm text-zinc-400 break-words">{e.notes}</p>}
+              <div className="flex gap-4"><button onClick={() => abrirEdicao(e)} className="min-h-11 text-sm text-[var(--accent)]">Editar</button><button onClick={() => excluir(e)} className="min-h-11 text-sm text-red-400">Excluir</button></div>
+            </div>)}
+          </div>
+          <div className="hidden sm:block overflow-x-auto">
             <table className="w-full text-sm">
               <thead className="bg-white/[0.03] text-zinc-400">
                 <tr>
@@ -226,7 +319,7 @@ export function DespesasClient() {
                       {formatCurrency(e.amount)}
                     </td>
                     <td className="px-4 py-3 text-right">
-                      <button onClick={() => excluir(e)} className="text-zinc-600 hover:text-red-400 transition">
+                      <button aria-label={`Excluir despesa ${e.description}`} onClick={() => excluir(e)} className="text-zinc-600 hover:text-red-400 transition">
                         <Trash2 size={15} />
                       </button>
                     </td>

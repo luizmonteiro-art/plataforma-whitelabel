@@ -23,7 +23,9 @@ async function compile(email) {
             if (globalThis.fixture.refresh) options.cookies.setAll([{name:'test-session',value:'refreshed',options:{path:'/'}}]);
             return {data:{user:globalThis.fixture.user}};
           } }, async rpc(name) {
-            return name === 'resolve_store' ? {data:globalThis.fixture.store,error:globalThis.fixture.error} : {data:globalThis.fixture.owns};
+            if (name === 'resolve_store') return {data:globalThis.fixture.store,error:globalThis.fixture.error};
+            if (name === 'store_is_available') return {data:globalThis.fixture.publicAvailable,error:globalThis.fixture.publicError};
+            return {data:globalThis.fixture.owns};
           }};
         }` }))
     }}],
@@ -35,9 +37,19 @@ async function compile(email) {
 const proxy = await compile('owner@example.test')
 const noOwnerProxy = await compile('')
 function fixture(overrides = {}) {
-  globalThis.fixture = { store: { id: 'real-store', plan_id: 'master', is_active: true, trial_expires_at: null }, user: { email: 'owner@example.test' }, owns: true, ...overrides }
+  globalThis.fixture = { store: { id: 'real-store', plan_id: 'master', is_active: true, trial_expires_at: null }, user: { email: 'owner@example.test' }, owns: true, publicAvailable: true, ...overrides }
 }
 const request = (path, headers = {}) => new NextRequest(`https://shop.example.test${path}`, { headers })
+
+test('private storefront blocks public pages while admin and login remain available', async () => {
+  fixture({ publicAvailable: false })
+  assert.equal((await proxy(request('/?store=demo'))).status, 404)
+  assert.equal((await proxy(request('/loja?store=demo'))).status, 404)
+  assert.equal((await proxy(request('/admin/login?store=demo'))).status, 200)
+  assert.equal((await proxy(request('/admin/vendas?store=demo'))).status, 200)
+  fixture({ publicError: {message: 'unavailable'} })
+  assert.equal((await proxy(request('/?store=demo'))).status, 503)
+})
 
 test('forwards trusted store identity, overriding client supplied identity', async () => {
   fixture()

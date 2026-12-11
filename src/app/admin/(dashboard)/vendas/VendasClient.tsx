@@ -5,8 +5,8 @@ import { Plus, TrendingUp, X, ChevronDown, Target, CheckCircle, XCircle, Search,
 import { useRouter } from 'next/navigation'
 import { formatCurrency, formatDateTime, paymentMethodLabel, cn } from '@/lib/utils'
 import { useSales, useProducts, useAdminStore, usePlan } from '@/contexts/AdminStore'
-import { saveSaleAtomic, setSalePaymentTerms, setSaleTradeIn } from '@/lib/db'
-import { pendingSaleJournal, type PendingSale } from '@/lib/pending-sale'
+import { saveSaleAtomic } from '@/lib/db'
+import { migratePendingSaleJournal, pendingSaleJournal, type PendingSale } from '@/lib/pending-sale'
 import type { Sale, PaymentMethod } from '@/types'
 
 interface SaleWithStatus extends Sale {
@@ -35,16 +35,36 @@ export function VendasClient() {
   const saving = useRef(false)
   const newSaleId = useRef<string | null>(null)
   const [recovery, setRecovery] = useState<PendingSale | null>(null)
+  const [journalReady, setJournalReady] = useState(false)
   useEffect(() => {
-    // Read browser-only storage after hydration; SSR cannot supply this snapshot.
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    try { setRecovery(pendingSaleJournal(sessionStorage, storeId).read()) }
-    catch { setError('Não foi possível ler a recuperação de vendas deste navegador. Confira os registros antes de continuar.') }
+    let cancelled = false
+    const loadJournal = async () => {
+      try {
+        if (!navigator.locks) throw new Error('Use um navegador atualizado para registrar vendas com segurança.')
+        await navigator.locks.request(`modus:sale:${storeId}`, { ifAvailable: true }, async lock => {
+          if (!lock) throw new Error('Outra venda está sendo processada. Atualize a página.')
+          const pending = migratePendingSaleJournal(sessionStorage, localStorage, storeId)
+          if (!cancelled) { setRecovery(pending); setJournalReady(true) }
+        })
+      } catch (err) { if (!cancelled) setError(err instanceof Error ? err.message : 'Não foi possível verificar a recuperação de vendas.') }
+    }
+    void loadJournal()
+    const sync = (event: StorageEvent) => {
+      if (event.key !== `modus:pending-sale:v1:${storeId}`) return
+      try {
+        const pending = pendingSaleJournal(localStorage, storeId).read()
+        setRecovery(pending)
+        if (!pending) newSaleId.current = null
+      }
+      catch { setError('Não foi possível verificar a recuperação de vendas.') }
+    }
+    window.addEventListener('storage', sync)
+    return () => { cancelled = true; window.removeEventListener('storage', sync) }
   }, [storeId])
 
   const persist = async (sale: Parameters<typeof saveSaleAtomic>[1], recovering = false) => {
     if (saving.current) return false
-    if (_error || !_loaded) {
+    if (_error || !_loaded || !journalReady) {
       setError('Atualize a página para carregar os dados antes de registrar outra operação.')
       return false
     }
@@ -52,8 +72,16 @@ export function VendasClient() {
     setBusy(true)
     setError(null)
     try {
-      const journal = pendingSaleJournal(sessionStorage, storeId)
+      if (!navigator.locks) throw new Error('Este navegador não permite registrar vendas com segurança. Use um navegador atualizado.')
+      return await navigator.locks.request(`modus:sale:${storeId}`, { ifAvailable: true }, async lock => {
+      if (!lock) { setError('Outra venda está sendo processada. Aguarde e atualize a página.'); return false }
+      const journal = pendingSaleJournal(localStorage, storeId)
       const previous = journal.read()
+      if (recovering && (!previous || previous.requestId !== recovery?.requestId)) {
+        setRecovery(previous)
+        setError('A operação pendente mudou. Atualize a página antes de continuar.')
+        return false
+      }
       if (previous && !recovering) {
         setRecovery(previous)
         setError('Confira a operação pendente antes de iniciar ou alterar outra venda.')
@@ -61,18 +89,24 @@ export function VendasClient() {
       }
       const pending = previous ?? journal.begin(sale)
       setRecovery(pending)
-      const saved = await saveSaleAtomic(storeId, pending.sale, pending.requestId)
+      let saved: Sale
+      try { saved = await saveSaleAtomic(storeId, pending.sale, pending.requestId) }
+      catch (err) {
+        if (err && typeof err === 'object' && 'code' in err && err.code === 'P0001') {
+          try { if (journal.read()?.requestId === pending.requestId) { journal.clear(); setRecovery(null) } } catch { /* Preserve journal if inaccessible. */ }
+        }
+        throw err
+      }
       setSalesRaw(prev => [saved, ...prev.filter(s => s.id !== saved.id)])
       journal.clear()
       setRecovery(null)
       await reload()
       return true
+      })
     } catch (err) {
       // A PostgreSQL exception rolls back the whole transaction. Transport
       // failures remain pending because the server may have committed.
-      if (err && typeof err === 'object' && 'code' in err && err.code === 'P0001') {
-        try { pendingSaleJournal(sessionStorage, storeId).clear(); setRecovery(null) } catch { /* Keep recovery visible. */ }
-      } else {
+      if (!(err && typeof err === 'object' && 'code' in err && err.code === 'P0001')) {
         // Make the recovery action reachable instead of leaving it behind a modal.
         setShowForm(false)
         setEditSale(null)
@@ -259,38 +293,17 @@ export function VendasClient() {
       total,
       payment_method: formPayment,
       customer_name: formCustomer || undefined,
+      finance: {
+        paymentType: formAPrazo ? 'aprazo' as const : 'avista' as const,
+        entry: formAPrazo ? Number(formEntrada.replace(',', '.')) || 0 : 0,
+        due: formAPrazo ? formVencimento || null : null,
+        tradeDevice: formTemTroca ? formTrocaAparelho.trim() : '',
+        tradeValue: formTemTroca ? Number(formTrocaValor.replace(',', '.')) || 0 : 0,
+      },
     }
     newSaleId.current ??= crypto.randomUUID()
     const saleId = newSaleId.current
     if (await persist({ ...payload, id: saleId, revision: 0, status: 'aprovado' })) {
-      // A condição de pagamento e a troca sao gravadas depois: save_sale_atomic
-      // e dona do estoque e do total, e nao foi estendida para nao arriscar
-      // suas defesas.
-      if (formAPrazo) {
-        try {
-          const atualizada = await setSalePaymentTerms(storeId, saleId, {
-            payment_type: 'aprazo',
-            valor_pago: Number(formEntrada.replace(',', '.')) || 0,
-            vencimento: formVencimento || null,
-          })
-          setSalesRaw(prev => prev.map(s => s.id === atualizada.id ? atualizada : s))
-        } catch {
-          setError('A venda foi registrada, mas não foi possível marcá-la como a prazo. Ajuste pela tela de Devedores.')
-        }
-      }
-      if (formTemTroca && Number(formTrocaValor.replace(',', '.')) > 0) {
-        try {
-          const comTroca = await setSaleTradeIn(
-            storeId, saleId, formTrocaAparelho.trim(),
-            Number(formTrocaValor.replace(',', '.')),
-          )
-          setSalesRaw(prev => prev.map(s => s.id === comTroca.id ? comTroca : s))
-        } catch (e) {
-          setError(e instanceof Error
-            ? `A venda foi registrada, mas a troca não: ${e.message}`
-            : 'A venda foi registrada, mas não foi possível gravar a troca.')
-        }
-      }
       newSaleId.current = null
       setShowForm(false)
       setFormProduct(''); setFormQty('1'); setFormCustomer('')
@@ -328,7 +341,7 @@ export function VendasClient() {
       {pendingCancellation && <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/75 p-4">
         <section role="dialog" aria-modal="true" aria-labelledby="cancel-sale-title" className="w-full max-w-sm rounded-2xl border border-white/10 bg-[#141414] p-6">
           <h2 id="cancel-sale-title" className="text-lg font-semibold">Cancelar venda?</h2>
-          <p className="my-4 text-sm text-zinc-300">Os itens voltarão ao estoque e o histórico será preservado.</p>
+          <p className="my-4 text-sm text-zinc-300">Os itens voltarão ao estoque e o histórico será preservado. Pagamentos não são estornados automaticamente; confira qualquer devolução ao cliente separadamente.</p>
           <div className="flex gap-3">
             <button autoFocus disabled={busy} onClick={()=>setPendingCancellation(null)} className="flex-1 rounded-xl border border-white/20 px-3 py-3">Manter venda</button>
             <button disabled={busy} onClick={async()=>{if(await persist({...pendingCancellation,status:'cancelado'}))setPendingCancellation(null)}} className="flex-1 rounded-xl bg-red-600 px-3 py-3 text-white">{busy ? 'Salvando...' : 'Confirmar cancelamento'}</button>
@@ -632,7 +645,7 @@ export function VendasClient() {
                               ? 'border-[var(--accent)]/30 bg-[var(--accent)]/[0.08] text-[var(--accent)]'
                               : 'border-orange-500/30 bg-orange-500/[0.08] text-orange-300')}>
                             {diferenca >= 0
-                              ? <>Cliente ainda paga <strong>{formatCurrency(diferenca)}</strong></>
+                              ? <>Valor após desconto da troca: <strong>{formatCurrency(diferenca)}</strong></>
                               : <>Troco para o cliente: <strong>{formatCurrency(-diferenca)}</strong></>}
                           </div>
                         )}

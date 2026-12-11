@@ -23,6 +23,12 @@ test('recovery is separated by store', () => {
   pendingSaleJournal(session, 'store-1').begin(sale)
   assert.equal(pendingSaleJournal(session, 'store-2').read(), null)
 })
+test('recovery preserves entry, due date and trade-in details', () => {
+  const session = storage()
+  const finance = { paymentType:'aprazo', entry:300, due:'2027-01-01', tradeDevice:'Usado', tradeValue:800 }
+  pendingSaleJournal(session, 'store-1').begin({ ...sale, finance })
+  assert.deepEqual(pendingSaleJournal(session, 'store-1').read().sale.finance, finance)
+})
 test('storage failure stops operation before sending it', () => {
   const session = storage()
   session.setItem = () => { throw new Error('storage disabled') }

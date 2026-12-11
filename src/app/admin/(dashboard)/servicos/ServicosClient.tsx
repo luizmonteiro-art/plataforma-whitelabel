@@ -5,13 +5,12 @@ import { Plus, Wrench, MessageCircle, X, ChevronDown, Edit2, Paperclip, CheckCir
 import { useRouter } from 'next/navigation'
 import { formatCurrency, formatDateTime, serviceStatusLabel, serviceStatusColor, cn } from '@/lib/utils'
 import { useServiceOrders, useAdminStore, useStoreConfig } from '@/contexts/AdminStore'
-import { upsertServiceOrder, updateServiceOrder, deleteServiceOrder } from '@/lib/db'
+import { upsertServiceOrder, updateServiceOrder, updateServiceOrderChecked, getServiceAttachments, uploadServiceAttachment, getServiceAttachmentUrl } from '@/lib/db'
+import type { ServiceAttachment } from '@/lib/db'
 import { novoIdOrdemServico } from '@/lib/ids'
 import type { ServiceOrder, ServiceStatus } from '@/types'
 
 interface Props { initialOrders: ServiceOrder[] }
-
-interface ArchivedOrder extends ServiceOrder { archived_at: string }
 
 const KANBAN_COLS: { status: ServiceStatus; label: string; color: string; bg: string; accent: string }[] = [
   { status: 'recebido',        label: 'Recebido',      color: 'border-zinc-500/40',    bg: 'bg-zinc-500/5',    accent: 'bg-zinc-400' },
@@ -24,8 +23,7 @@ const KANBAN_COLS: { status: ServiceStatus; label: string; color: string; bg: st
 
 const emptyForm = { customer_name: '', customer_phone: '', device_brand: '', device_model: '', problem: '' }
 
-interface Attachment { name: string; url: string; type: string; addedAt: string }
-type OrderAttachments = Record<string, Attachment[]>
+type OrderAttachments = Record<string, ServiceAttachment[]>
 
 export function ServicosClient({ initialOrders: _ }: Props) {
   const router = useRouter()
@@ -36,7 +34,8 @@ export function ServicosClient({ initialOrders: _ }: Props) {
     `https://wa.me/55${(phone || '').replace(/\D/g, '')}?text=${encodeURIComponent(text)}`
   const [orders, setOrdersRaw] = useServiceOrders()
   const setOrders = (fn: (prev: ServiceOrder[]) => ServiceOrder[]) => setOrdersRaw(fn)
-  const [archived, setArchived] = useState<ArchivedOrder[]>([])
+  const archived = orders.filter(o => o.status === 'entregue')
+  const openOrders = orders.filter(o => o.status !== 'entregue')
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState(emptyForm)
   const [view, setView] = useState<'kanban' | 'list'>('kanban')
@@ -47,6 +46,8 @@ export function ServicosClient({ initialOrders: _ }: Props) {
 
   const [editOrder, setEditOrder] = useState<ServiceOrder | null>(null)
   const [attachments, setAttachments] = useState<OrderAttachments>({})
+  const [uploadingAttachment, setUploadingAttachment] = useState(false)
+  const [attachmentError, setAttachmentError] = useState('')
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   const handleCreate = async () => {
@@ -70,17 +71,19 @@ export function ServicosClient({ initialOrders: _ }: Props) {
   }
 
   const moveStatus = async (id: string, status: ServiceStatus) => {
-    const anterior = orders.find(o => o.id === id)?.status
+    const anterior = orders.find(o => o.id === id)
     const updated_at = new Date().toISOString()
     setOrders(prev => prev.map(o => o.id === id ? { ...o, status, updated_at } : o))
     if (editOrder?.id === id) setEditOrder(prev => prev ? { ...prev, status } : null)
     try {
-      await updateServiceOrder(storeId, id, { status, updated_at })
+      const saved = await updateServiceOrder(storeId, id, { status, updated_at })
+      setOrders(prev => prev.map(o => o.id === id ? saved : o))
+      if (editOrder?.id === id) setEditOrder(prev => prev ? { ...prev, status: saved.status, updated_at: saved.updated_at } : null)
     } catch {
       // desfaz o otimismo: o card voltaria pra coluna errada no próximo reload
       if (anterior) {
-        setOrders(prev => prev.map(o => o.id === id ? { ...o, status: anterior } : o))
-        if (editOrder?.id === id) setEditOrder(prev => prev ? { ...prev, status: anterior } : null)
+        setOrders(prev => prev.map(o => o.id === id ? anterior : o))
+        if (editOrder?.id === id) setEditOrder(prev => prev ? { ...prev, status: anterior.status, updated_at: anterior.updated_at } : null)
       }
       alert('Não foi possível mover a ordem de serviço. Verifique sua conexão e tente novamente.')
     }
@@ -90,13 +93,12 @@ export function ServicosClient({ initialOrders: _ }: Props) {
     const order = orders.find(o => o.id === id)
     if (!order) return
     try {
-      await updateServiceOrder(storeId, id, { status: 'entregue', updated_at: new Date().toISOString() })
+      const saved = await updateServiceOrder(storeId, id, { status: 'entregue', updated_at: new Date().toISOString() })
+      setOrders(prev => prev.map(o => o.id === id ? saved : o))
     } catch {
       alert('Não foi possível finalizar a ordem de serviço. Verifique sua conexão e tente novamente.')
       return
     }
-    setOrders(prev => prev.filter(o => o.id !== id))
-    setArchived(prev => [...prev, { ...order, status: 'entregue', archived_at: new Date().toISOString() }])
     if (editOrder?.id === id) setEditOrder(null)
   }
 
@@ -119,27 +121,46 @@ export function ServicosClient({ initialOrders: _ }: Props) {
   }
   const onDragEnd = () => { setDragging(null); setDragOver(null) }
 
-  const handleFileAttach = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleFileAttach = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!editOrder || !e.target.files?.length) return
     const file = e.target.files[0]
-    const reader = new FileReader()
-    reader.onload = ev => {
-      const att: Attachment = { name: file.name, url: ev.target?.result as string, type: file.type, addedAt: new Date().toISOString() }
-      setAttachments(prev => ({ ...prev, [editOrder.id]: [...(prev[editOrder.id] ?? []), att] }))
-    }
-    reader.readAsDataURL(file)
     e.target.value = ''
+    if (uploadingAttachment) return
+    const orderId = editOrder.id
+    setUploadingAttachment(true); setAttachmentError('')
+    try {
+      const saved = await uploadServiceAttachment(storeId, orderId, file)
+      setAttachments(prev => ({ ...prev, [orderId]: [...(prev[orderId] ?? []).filter(a => a.id !== saved.id), saved] }))
+    } catch (error) { setAttachmentError(error instanceof Error ? error.message : 'Não foi possível confirmar o envio. Atualize a lista antes de reenviar.') }
+    finally { setUploadingAttachment(false) }
+  }
+
+  const openAttachment = async (attachment: ServiceAttachment) => {
+    const tab = window.open('about:blank', '_blank')
+    try {
+      const url = await getServiceAttachmentUrl(attachment.object_path, attachment.file_name)
+      if (tab) tab.location.href = url
+      else { setAttachmentError('Permita a abertura de novas abas para baixar o anexo.') }
+    } catch { tab?.close(); setAttachmentError('Não foi possível abrir o anexo. Verifique sua conexão.') }
   }
 
   const saveEdit = async () => {
     if (!editOrder) return
-    const updated = { ...editOrder, updated_at: new Date().toISOString() }
-    await upsertServiceOrder(storeId, updated).catch(console.error)
-    setOrders(prev => prev.map(o => o.id === editOrder.id ? updated : o))
-    setEditOrder(null)
+    const original = orders.find(o => o.id === editOrder.id)
+    if (!original) { alert('Ordem indisponível. Atualize a página.'); return }
+    try {
+      const saved = await updateServiceOrderChecked(storeId, original, editOrder)
+      setOrders(prev => prev.map(o => o.id === editOrder.id ? saved : o))
+      setEditOrder(null)
+    } catch (error) { alert(error instanceof Error ? error.message : 'Não foi possível salvar a ordem. Verifique a conexão e tente novamente.') }
   }
 
-  const openCard = (order: ServiceOrder) => { setEditOrder(order) }
+  const openCard = (order: ServiceOrder) => {
+    setEditOrder(order); setAttachmentError('')
+    getServiceAttachments(storeId, order.id)
+      .then(items => setAttachments(prev => ({ ...prev, [order.id]: items })))
+      .catch(() => setAttachmentError('Não foi possível carregar os anexos. Reabra a ordem para tentar novamente.'))
+  }
 
   return (
     <div className="space-y-6">
@@ -152,7 +173,7 @@ export function ServicosClient({ initialOrders: _ }: Props) {
           <div>
             <h1 className="text-2xl font-bold text-white">Ordens de Serviço</h1>
             <p className="text-sm text-zinc-500 mt-0.5">
-              {orders.length} em aberto · {archived.length} arquivada{archived.length !== 1 ? 's' : ''} · Arraste os cards para mover entre etapas
+              {openOrders.length} em aberto · {archived.length} arquivada{archived.length !== 1 ? 's' : ''} · Arraste os cards para mover entre etapas
             </p>
           </div>
           <div className="flex items-center gap-3">
@@ -171,7 +192,7 @@ export function ServicosClient({ initialOrders: _ }: Props) {
       {view === 'kanban' ? (
         <div className="flex gap-3 overflow-x-auto pb-4 scroll-hidden">
           {KANBAN_COLS.map(col => {
-            const colOrders = orders.filter(o => o.status === col.status)
+            const colOrders = openOrders.filter(o => o.status === col.status)
             const isOver = dragOver === col.status
             return (
               <div
@@ -283,7 +304,7 @@ export function ServicosClient({ initialOrders: _ }: Props) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.04]">
-                {orders.map(order => (
+                {openOrders.map(order => (
                   <tr key={order.id} className="hover:bg-white/[0.02] transition-colors cursor-pointer" onClick={() => openCard(order)}>
                     <td className="px-4 py-3 text-xs font-mono text-zinc-500">{order.id}</td>
                     <td className="px-4 py-3">
@@ -317,7 +338,7 @@ export function ServicosClient({ initialOrders: _ }: Props) {
                 ))}
               </tbody>
             </table>
-            {orders.length === 0 && <div className="text-center py-12 text-zinc-600 text-sm">Nenhuma ordem em aberto.</div>}
+            {openOrders.length === 0 && <div className="text-center py-12 text-zinc-600 text-sm">Nenhuma ordem em aberto.</div>}
           </div>
         </div>
       )}
@@ -333,14 +354,14 @@ export function ServicosClient({ initialOrders: _ }: Props) {
           {showArchived && (
             <div className="space-y-2 opacity-60">
               {archived.map(order => (
-                <div key={order.id} className="flex items-center gap-4 p-4 rounded-2xl bg-[#111] border border-white/[0.04]">
+                <button type="button" key={order.id} onClick={() => openCard(order)} className="w-full text-left flex items-center gap-4 p-4 rounded-2xl bg-[#111] border border-white/[0.04] hover:border-white/20">
                   <Archive size={14} className="text-purple-400 shrink-0" />
                   <div className="flex-1 min-w-0">
                     <p className="text-sm text-zinc-400">{order.customer_name} · {order.device_brand} {order.device_model}</p>
-                    <p className="text-xs text-zinc-600">Arquivado em {formatDateTime(order.archived_at)}</p>
+                    <p className="text-xs text-zinc-600">Arquivado em {formatDateTime(order.updated_at ?? order.created_at)}</p>
                   </div>
                   <span className="text-[10px] text-purple-400/70 border border-purple-500/20 px-2 py-0.5 rounded-full">Entregue</span>
-                </div>
+                </button>
               ))}
             </div>
           )}
@@ -455,24 +476,24 @@ export function ServicosClient({ initialOrders: _ }: Props) {
               <div>
                 <div className="flex items-center justify-between mb-2">
                   <label className="text-xs font-medium text-zinc-400">Anexos</label>
-                  <button onClick={() => fileInputRef.current?.click()}
+                  <button disabled={uploadingAttachment} onClick={() => fileInputRef.current?.click()}
                     className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-500/10 border border-blue-500/25 text-blue-400 hover:bg-blue-500/20 active:scale-95 rounded-xl text-xs font-medium transition-all">
-                    <Paperclip size={12} /> Anexar
+                    <Paperclip size={12} /> {uploadingAttachment ? 'Enviando...' : 'Anexar'}
                   </button>
                   <input ref={fileInputRef} type="file" accept="image/*,.pdf" className="hidden" onChange={handleFileAttach} />
                 </div>
                 {attachments[editOrder.id]?.length > 0 ? (
                   <div className="grid grid-cols-3 gap-2">
-                    {attachments[editOrder.id].map((att, i) => (
-                      <div key={i} className="rounded-xl overflow-hidden border border-white/[0.06] bg-[#1a1a1a]">
-                        {att.type.startsWith('image/') ? <img src={att.url} alt={att.name} className="w-full h-20 object-cover" /> : <div className="h-20 flex items-center justify-center"><Paperclip size={20} className="text-zinc-600" /></div>}
-                        <p className="text-[9px] text-zinc-600 px-2 py-1 truncate">{att.name}</p>
-                      </div>
+                    {attachments[editOrder.id].map(att => (
+                      <button key={att.id} onClick={() => openAttachment(att)} className="rounded-xl overflow-hidden border border-white/[0.06] bg-[#1a1a1a] p-3 text-left text-zinc-300 hover:text-white">
+                        <Paperclip size={18} /><span className="block text-xs mt-2 break-all">{att.file_name}</span>
+                      </button>
                     ))}
                   </div>
                 ) : (
-                  <p className="text-xs text-zinc-700 italic">Adicione fotos, comprovantes ou autorizações.</p>
+                  <p className="text-xs text-zinc-400">JPG, PNG, WEBP ou PDF de até 10 MB. Acesso restrito à loja.</p>
                 )}
+                {attachmentError && <p role="alert" className="text-xs text-red-400 mt-2">{attachmentError}</p>}
               </div>
 
               {/* WhatsApp */}

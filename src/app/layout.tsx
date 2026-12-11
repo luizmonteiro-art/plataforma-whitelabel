@@ -4,6 +4,24 @@ import "./globals.css";
 import { getStoreConfig } from "@/lib/db";
 import { getStoreIdFromHeaders } from "@/lib/store-headers";
 import StoreTheme from "@/components/StoreTheme";
+import { createServerClient } from '@supabase/ssr';
+import { cookies } from 'next/headers';
+import { cache } from 'react';
+
+// Private stores hide config from anonymous reads; a signed-in owner can still
+// receive their own name and theme through the normal RLS-protected session.
+const getLayoutConfig = cache(async (storeId: string) => {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL ?? ''
+  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ?? ''
+  if (!url.startsWith('http') || !key) return getStoreConfig(storeId)
+  const cookieStore = await cookies()
+  const client = createServerClient(url, key, { cookies: {
+    getAll() { return cookieStore.getAll() },
+    setAll() { /* Session refresh is handled by proxy. */ },
+  } })
+  const { data } = await client.from('store_config').select('store_name,about,accent_color').eq('store_id', storeId).maybeSingle()
+  return data
+})
 
 const inter = Inter({
   variable: "--font-inter",
@@ -29,7 +47,7 @@ export const viewport: Viewport = {
 export async function generateMetadata(): Promise<Metadata> {
   try {
     const storeId = await getStoreIdFromHeaders()
-    const config = storeId ? await getStoreConfig(storeId) : null
+    const config = storeId ? await getLayoutConfig(storeId) : null
     const name = config?.store_name ?? "Plataforma White-Label"
     return {
       title: `${name} — Loja de Celulares & Assistência Técnica`,
@@ -47,7 +65,7 @@ export default async function RootLayout({
   try {
     const storeId = await getStoreIdFromHeaders()
     if (storeId) {
-      const config = await getStoreConfig(storeId)
+      const config = await getLayoutConfig(storeId)
       accentColor = config?.accent_color ?? "#22c55e"
     }
   } catch {}

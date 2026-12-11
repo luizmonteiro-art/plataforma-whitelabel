@@ -1,9 +1,24 @@
 import type { Sale } from '@/types'
 
-export type SaleInput = Pick<Sale, 'id' | 'items' | 'total' | 'payment_method' | 'customer_name' | 'status' | 'revision'>
+export type SaleInput = Pick<Sale, 'id' | 'items' | 'total' | 'payment_method' | 'customer_name' | 'status' | 'revision'> & {
+  finance?: { paymentType: 'avista' | 'aprazo'; entry: number; due: string | null; tradeDevice: string; tradeValue: number }
+}
 export interface PendingSale { requestId: string; sale: SaleInput }
 
-// Session-scoped recovery only. The database remains the source of truth.
+/** Move an old tab-scoped recovery without replacing a different pending sale. */
+export function migratePendingSaleJournal(legacy: Storage, persistent: Storage, storeId: string): PendingSale | null {
+  const key = `modus:pending-sale:v1:${storeId}`
+  const old = pendingSaleJournal(legacy, storeId).read()
+  const current = pendingSaleJournal(persistent, storeId).read()
+  if (old && current && JSON.stringify(old) !== JSON.stringify(current)) {
+    throw new Error('Há duas vendas pendentes diferentes. Confira os registros antes de continuar.')
+  }
+  if (old && !current) persistent.setItem(key, JSON.stringify(old))
+  if (old) legacy.removeItem(key)
+  return current ?? old
+}
+
+// Browser-persistent recovery; the database remains the source of truth.
 export function pendingSaleJournal(storage: Storage, storeId: string) {
   const key = `modus:pending-sale:v1:${storeId}`
   return {
