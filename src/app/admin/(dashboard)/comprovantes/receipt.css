@@ -1,0 +1,22 @@
+.receipt-print { color:#18181b; font-family:Arial,sans-serif; line-height:1.5; }
+.receipt-print .receipt-header { display:flex; justify-content:space-between; gap:20px; border-bottom:2px solid #27272a; padding-bottom:18px; }
+.receipt-print .receipt-header h2 { margin:0; font-size:20px; font-weight:700; }
+.receipt-print .receipt-header p { margin:2px 0; font-size:12px; }
+.receipt-print .receipt-doc { text-align:right; }
+.receipt-print section { padding:16px 0; border-bottom:1px solid #e4e4e7; break-inside:avoid; }
+.receipt-print h3 { margin:0 0 8px; font-weight:700; font-size:14px; text-transform:uppercase; letter-spacing:.04em; }
+.receipt-print section p { margin:4px 0; font-size:13px; overflow-wrap:anywhere; }
+.receipt-pre { white-space:pre-wrap; }
+.receipt-cancelled { color:#991b1b; border:2px solid #991b1b; padding:10px; margin:18px 0 0; text-align:center; font-weight:700; }
+.receipt-signatures { display:flex; gap:32px; padding-top:56px; font-size:12px; text-align:center; }
+.receipt-signatures div { flex:1; border-top:1px solid #71717a; padding-top:6px; }
+.receipt-print footer { margin-top:32px; font-size:11px; text-align:center; color:#52525b; }
+@media (max-width:520px) { .receipt-print {padding:20px}.receipt-print .receipt-header {flex-direction:column}.receipt-print .receipt-doc {text-align:left} }
+@media print {
+  @page { size:A4; margin:14mm; }
+  body * { visibility:hidden !important; }
+  .receipt-print, .receipt-print * { visibility:visible !important; }
+  .receipt-print:not(.receipt-print--permitted), .receipt-print:not(.receipt-print--permitted) * { visibility:hidden !important; }
+  .receipt-print { position:absolute; top:0; left:0; width:100%; margin:0; padding:0; box-shadow:none; border:0; }
+  .receipt-print .receipt-header {flex-direction:row}.receipt-print .receipt-doc{text-align:right}
+}

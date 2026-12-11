@@ -135,6 +135,7 @@ export const ROUTE_MODULE: { prefix: string; exact?: boolean; module: ModuleFlag
   { prefix: '/admin/dashboard', module: 'DASHBOARD' },
   { prefix: '/admin/estoque', module: 'ESTOQUE' },
   { prefix: '/admin/vendas', module: 'VENDAS' },
+  { prefix: '/admin/comprovantes', module: 'VENDAS' },
   { prefix: '/admin/servicos', module: 'ORDENS_SERVICO' },
   { prefix: '/admin/agendamentos', module: 'AGENDAMENTOS' },
   { prefix: '/admin/orcamentos', module: 'ORCAMENTOS' },

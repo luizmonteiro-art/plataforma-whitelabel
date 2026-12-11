@@ -14,6 +14,7 @@ import type {
   Expense, DashboardPeriod, SalePaymentType,
 } from '@/types'
 import type { SaleInput } from '@/lib/pending-sale'
+import type { SaleReceipt, ReceiptDocument, SaleSnapshot } from '@/lib/receipt'
 
 /**
  * Seletor de cliente Supabase, ciente do contexto (RLS):
@@ -340,6 +341,21 @@ export async function getSales(storeId: string): Promise<Sale[]> {
     .order('created_at', { ascending: false })
   if (error) throw error
   return (data ?? []) as Sale[]
+}
+
+export async function getSaleReceipts(storeId: string): Promise<SaleReceipt[]> {
+  const { data, error } = await db().from('sale_receipts').select('*').eq('store_id',storeId).order('created_at',{ascending:false})
+  if (error) throw error
+  return (data ?? []) as SaleReceipt[]
+}
+
+export async function createSaleReceipt(storeId: string, id: string, saleId: string | null, document: ReceiptDocument, saleSnapshot: SaleSnapshot | null): Promise<SaleReceipt> {
+  const result = await db().from('sale_receipts').insert({ id, store_id: storeId, sale_id: saleId, document, sale_snapshot: saleSnapshot }).select().single()
+  if (!result.error) return result.data as SaleReceipt
+  // If the response was lost, re-read the same identifier instead of creating a duplicate.
+  const existing = await db().from('sale_receipts').select('*').eq('store_id',storeId).eq('id',id).maybeSingle()
+  if (existing.data) return existing.data as SaleReceipt
+  throw result.error
 }
 
 export async function saveSaleAtomic(storeId: string, sale: SaleInput, requestId: string) {

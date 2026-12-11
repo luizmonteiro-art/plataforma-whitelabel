@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useMemo, useRef, useEffect } from 'react'
-import { Plus, TrendingUp, X, ChevronDown, Target, CheckCircle, XCircle, Search, ArrowLeft, Edit2, Package, Percent, Tag, Download, BarChart3 } from 'lucide-react'
+import { Plus, TrendingUp, X, ChevronDown, Target, CheckCircle, XCircle, Search, ArrowLeft, Edit2, Package, Percent, Tag, Download, BarChart3, FileText } from 'lucide-react'
 import { useRouter } from 'next/navigation'
 import { formatCurrency, formatDateTime, paymentMethodLabel, cn } from '@/lib/utils'
 import { useSales, useProducts, useAdminStore, usePlan } from '@/contexts/AdminStore'
@@ -380,6 +380,7 @@ export function VendasClient() {
                 <Download size={16} /> Exportar CSV
               </button>
             )}
+            <button onClick={() => router.push('/admin/comprovantes')} className="flex min-h-11 items-center gap-2 rounded-xl border border-white/20 px-4 text-sm font-semibold text-zinc-100">Comprovantes</button>
             <button onClick={() => setShowForm(true)} className="flex items-center gap-2 px-4 py-2.5 bg-[var(--accent)] hover:bg-[var(--accent)] active:scale-95 text-black font-semibold rounded-xl transition-all text-sm">
               <Plus size={16} /> Registrar venda
             </button>
@@ -511,6 +512,7 @@ export function VendasClient() {
           <p className="text-xs text-zinc-400">{formatDateTime(sale.created_at)}</p>
           {sale.stock_managed && <div className="mt-4 flex flex-wrap gap-2">
             <button disabled={busy} onClick={()=>openEdit(sale)} className="min-h-11 rounded-xl border border-white/20 px-4 text-sm">Editar venda</button>
+            {sale.saleStatus === 'aprovado' && <button onClick={()=>router.push(`/admin/comprovantes?venda=${encodeURIComponent(sale.id)}`)} className="min-h-11 rounded-xl border border-white/20 px-4 text-sm">Comprovante</button>}
             {sale.saleStatus==='pendente' && <button disabled={busy} onClick={()=>changeStatus(sale.id,'aprovado')} className="min-h-11 rounded-xl border border-green-500/40 px-4 text-sm text-green-300">Aprovar</button>}
             {sale.saleStatus!=='cancelado' && <button disabled={busy} onClick={()=>changeStatus(sale.id,'cancelado')} className="min-h-11 rounded-xl border border-red-500/40 px-4 text-sm text-red-300">Cancelar venda</button>}
           </div>}
@@ -547,6 +549,7 @@ export function VendasClient() {
                   <td className="px-4 py-3 text-xs text-zinc-600 whitespace-nowrap">{formatDateTime(sale.created_at)}</td>
                   <td className="px-4 py-3">
                     <div className="flex items-center gap-1">
+                      {sale.saleStatus === 'aprovado' && <button onClick={() => router.push(`/admin/comprovantes?venda=${encodeURIComponent(sale.id)}`)} aria-label="Gerar comprovante" title="Gerar comprovante" className="rounded-lg p-2 text-zinc-400 hover:bg-white/10 hover:text-white"><FileText size={15}/></button>}
                       {/* Editar */}
                       <button disabled={busy || !sale.stock_managed} onClick={() => openEdit(sale)} title="Editar venda"
                         className="p-1.5 rounded-lg text-zinc-600 hover:text-blue-400 hover:bg-blue-500/10 active:scale-90 transition-all">
